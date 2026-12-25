@@ -2,7 +2,7 @@
 
 Per-session, local, searchable history for Pi's retrieval-based context. Keeps pi's compaction
 summary, offloads large tool output verbatim to local artifact files, and gives the model
-`recall_search` / `recall_read` tools to recover exact details on demand. Does not share memory
+a `recall` tool (`action=search` / `action=get`) to recover exact details on demand. Does not share memory
 across sessions.
 
 ## Highlights
@@ -38,16 +38,16 @@ Requires Pi and Node.js 22.19 or newer. Then run `/reload`, or start a new sessi
 ## Tools
 
 ```js
-recall_search({ query: "TS2322", role: "toolResult", limit: 5, max_chars: 600 })
-recall_search({ query: "RECALL_EVIDENCE_7319", limit: 10 })
-recall_read({ entry_id: "70ba1229", before: 1, after: 1, max_chars: 4000 })
+recall({ action: "search", query: "TS2322", role: "toolResult", limit: 5, max_chars: 600 })
+recall({ action: "search", query: "RECALL_EVIDENCE_7319", limit: 10 })
+recall({ action: "get", entry_id: "70ba1229", before: 1, after: 1, max_chars: 4000 })
 ```
 
-- `recall_search(query, role?, limit?, max_chars?)` searches the current session's indexed entries
-  and offloaded artifacts. Returns `entry_id` snippets, or artifact id/path/match line. When both
-  match, both get result slots.
-- `recall_read(entry_id, before?, after?, max_chars?)` reads exact indexed entry text, optionally
-  with up to 5 neighboring entries; truncation reports remaining characters.
+- `recall({ action: "search", query, role?, limit?, max_chars? })` searches the current session's
+  indexed entries and offloaded artifacts. Returns `entry_id` snippets, or artifact id/path/match
+  line. When both match, both get result slots.
+- `recall({ action: "get", entry_id, before?, after?, max_chars? })` reads exact indexed entry text,
+  optionally with up to 5 neighboring entries; truncation reports remaining characters.
 - For an artifact hit, use the built-in `read` tool with the returned `path`, `offset`, `limit`.
 - Ordinary turns are unchanged: indexing runs at `session_start`, `turn_end`, `session_compact`,
   and `session_tree`, never inside a search call.
@@ -56,6 +56,7 @@ recall_read({ entry_id: "70ba1229", before: 1, after: 1, max_chars: 4000 })
 
 | Command | Action |
 | --- | --- |
+| `/recall <query>` | explicit prompt to search history with `recall` |
 | `/recall-offload` | dry-run with configured defaults |
 | `/recall-offload 12000 2` | dry-run with threshold 12000, keepRecent 2 |
 | `/recall-offload 12000 2 apply` | apply that offload |
@@ -68,7 +69,7 @@ recall_read({ entry_id: "70ba1229", before: 1, after: 1, max_chars: 4000 })
 values, and flags.
 
 Dry-run never changes context. Apply writes old full outputs to local artifacts, indexes them for
-`recall_search`, and appends `context_edit` pointers. Raw session JSONL is unchanged. The next
+recall action=search, and appends `context_edit` pointers. Raw session JSONL is unchanged. The next
 request rebuilds its prompt prefix once; the smaller prefix is cached normally afterwards.
 
 ## Configuration
@@ -109,7 +110,7 @@ Precedence: command-line arguments > `PI_RECALL_OFFLOAD_CHARS` > config file > d
   export/share.
 - Keyword search does not cover semantic paraphrases; short Chinese queries (<3 chars) fall back to
   LIKE without BM25 ranking.
-- Retrieval depends on the model choosing to call `recall_search`.
+- Retrieval depends on the model choosing to call `recall`.
 
 ## More
 

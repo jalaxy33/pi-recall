@@ -54,7 +54,7 @@ Then `/name recall-verify`.
 
 1. **Basic recall**
    - Seed `VERIFY_ALPHA` / `VERIFY_BETA` facts.
-   - `recall_search("VERIFY_ALPHA", limit=3)` then `recall_read`.
+   - `recall({ action: "search", query: "VERIFY_ALPHA", limit: 3 })` then `recall({ action: "get", entry_id })`.
    - Confirm entry pointers, exact text, no current-call echo.
 
 2. **Short Chinese query**
@@ -64,7 +64,7 @@ Then `/name recall-verify`.
 3. **Automatic artifact offload**
    - Run a bash command printing 401 lines with `VERIFY_ARTIFACT_MARKER token=K9-771-QUARTZ` at line 200.
    - Confirm result is `<artifact ...>` descriptor, artifact file exists, full text has 401 lines.
-   - `recall_search("VERIFY_ARTIFACT_MARKER", limit=10)` returns artifact hit with `line=200`.
+   - `recall({ action: "search", query: "VERIFY_ARTIFACT_MARKER", limit: 10 })` returns artifact hit with `line=200`.
    - `read(path, offset=197, limit=7)` returns exact line 200 text.
 
 4. **Explicit old-context offload**
@@ -80,7 +80,7 @@ Then `/name recall-verify`.
 
 6. **Compaction**
    - `/compact` with small `keepRecentTokens`.
-   - Confirm `compaction` + `pi-recall-compaction-index` entries, hidden entry pointers, and recovery through `recall_search`/`recall_read`.
+   - Confirm `compaction` + `pi-recall-compaction-index` entries, hidden entry pointers, and recovery through `recall` search/get.
    - Confirm no duplicate index.
 
 7. **Isolation**

@@ -104,15 +104,14 @@ try {
     agentDir: getAgentDir(),
     sessionManager: manager,
     resourceLoader,
-    tools: ["read", "bash", "recall_search", "recall_read"],
+    tools: ["read", "bash", "recall"],
   });
   session = created.session;
   await session.bindExtensions({});
   session.agent.streamFunction = fakeSummaryStream;
 
   const activeTools = session.getActiveToolNames?.() ?? [];
-  assert(activeTools.includes("recall_search"), `recall_search not active: ${activeTools.join(",")}`);
-  assert(activeTools.includes("recall_read"), `recall_read not active: ${activeTools.join(",")}`);
+  assert(activeTools.includes("recall"), `recall not active: ${activeTools.join(",")}`);
   assert(existsSync(join(recallDir, `${manager.getSessionId()}.sqlite`)), "per-session sqlite not created at session_start");
 
   const result = await session.compact();
@@ -256,7 +255,7 @@ try {
       resourceLoader: loader,
       model: smallContextModel,
       settingsManager: settings,
-      tools: ["big", "recall_search", "recall_read"],
+      tools: ["big", "recall"],
       customTools: [bigTool],
     });
     autoSession = created.session;

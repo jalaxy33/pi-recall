@@ -288,19 +288,15 @@ function createCtx(
   };
 }
 
-await check("extension indexes current session and serves both tools", async () => {
+await check("extension indexes current session and serves recall actions", async () => {
   const extDir = join(root, "extension-index");
   process.env.PI_RECALL_DIR = extDir;
 
   const { handlers, tools } = createHarness();
-  assert(tools.has("recall_search") && tools.has("recall_read"), "tools not registered");
+  assert(tools.has("recall"), "recall tool not registered");
   assert(
-    !("session_id" in tools.get("recall_search").parameters.properties),
-    "recall_search must not accept session_id",
-  );
-  assert(
-    !("session_id" in tools.get("recall_read").parameters.properties),
-    "recall_read must not accept session_id",
+    !("session_id" in tools.get("recall").parameters.properties),
+    "recall must not accept session_id",
   );
 
   let currentEntries = entries.slice(0, 5);
@@ -314,8 +310,8 @@ await check("extension indexes current session and serves both tools", async () 
   };
 
   await emit("session_start");
-  const search = tools.get("recall_search");
-  const searchResult = await search.execute("call-1", { query: "构建命令" }, undefined, undefined, ctx);
+  const search = tools.get("recall");
+  const searchResult = await search.execute("call-1", { action: "search", query: "构建命令" }, undefined, undefined, ctx);
   const searchText = searchResult.content.map((block: any) => block.text).join("\n");
   expectIncludes(searchText, "entry=e0000001", "extension search result");
   assert(searchResult.details.results.length === 1, "search details count wrong");
@@ -331,14 +327,14 @@ await check("extension indexes current session and serves both tools", async () 
   currentEntries = [...entries.slice(0, 5), nextEntry];
   await emit("turn_end");
 
-  const laterResult = await search.execute("call-2", { query: "blue-green" }, undefined, undefined, ctx);
+  const laterResult = await search.execute("call-2", { action: "search", query: "blue-green" }, undefined, undefined, ctx);
   const laterText = laterResult.content.map((block: any) => block.text).join("\n");
   expectIncludes(laterText, "entry=e0000010", "incremental search result");
 
-  const read = tools.get("recall_read");
+  const read = tools.get("recall");
   const readResult = await read.execute(
     "call-3",
-    { entry_id: "e0000001", max_chars: 10 },
+    { action: "get", entry_id: "e0000001", max_chars: 10 },
     undefined,
     undefined,
     ctx,
@@ -383,11 +379,11 @@ await check("isolates sessions in separate index files", async () => {
   await emit("session_start", ctxA);
   await emit("session_start", ctxB);
 
-  const search = tools.get("recall_search");
-  const cross = await search.execute("c1", { query: "ONLY_SESSION_A_FACT" }, undefined, undefined, ctxB);
+  const search = tools.get("recall");
+  const cross = await search.execute("c1", { action: "search", query: "ONLY_SESSION_A_FACT" }, undefined, undefined, ctxB);
   const crossText = cross.content.map((block: any) => block.text).join("\n");
   expectIncludes(crossText, "No matching history entries in this session.", "cross-session isolation");
-  const own = await search.execute("c2", { query: "ONLY_SESSION_B_FACT" }, undefined, undefined, ctxB);
+  const own = await search.execute("c2", { action: "search", query: "ONLY_SESSION_B_FACT" }, undefined, undefined, ctxB);
   const ownText = own.content.map((block: any) => block.text).join("\n");
   expectIncludes(ownText, "entry=b1", "own-session search");
   assert(existsSync(join(extDir, "session-a.sqlite")), "session A index file missing");
@@ -463,8 +459,8 @@ await check("appends a compaction evidence index with entry pointers", async () 
   assert(sent.length === 1, "duplicate compaction index was appended");
 
   // The hidden entry is still retrievable after compaction through the current session index.
-  const search = tools.get("recall_search");
-  const found = await search.execute("c-search", { query: "blue-green" }, undefined, undefined, ctx);
+  const search = tools.get("recall");
+  const found = await search.execute("c-search", { action: "search", query: "blue-green" }, undefined, undefined, ctx);
   const foundText = found.content.map((block: any) => block.text).join("\n");
   expectIncludes(foundText, "entry=c1", "retrieval after compaction");
   return "one index message with c1 pointer; duplicate suppressed; history still searchable";
@@ -511,8 +507,8 @@ await check("offloads large tool results and indexes artifacts", async () => {
   assert(existsSync(artifact.path), "artifact file not created");
   assert(readFileSync(artifact.path, "utf8") === big, "artifact file content mismatch");
 
-  const search = tools.get("recall_search");
-  const found = await search.execute("call-search", { query: "NEEDLE_ARTIFACT_123" }, undefined, undefined, ctx);
+  const search = tools.get("recall");
+  const found = await search.execute("call-search", { action: "search", query: "NEEDLE_ARTIFACT_123" }, undefined, undefined, ctx);
   const text = found.content.map((block: any) => block.text).join("\n");
   expectIncludes(text, `artifact=${artifact.id}`, "artifact search hit");
   expectIncludes(text, `path=${artifact.path}`, "artifact path in search hit");
@@ -533,7 +529,7 @@ await check("offloads large tool results and indexes artifacts", async () => {
   for (const sessionHandler of handlers.get("session_start") ?? []) await sessionHandler({}, mixedCtx);
   const mixed = await search.execute(
     "call-search-mixed",
-    { query: "NEEDLE_ARTIFACT_123", limit: 2 },
+    { action: "search", query: "NEEDLE_ARTIFACT_123", limit: 2 },
     undefined,
     undefined,
     mixedCtx,
@@ -677,8 +673,8 @@ await check("recall-offload dry-run and applies context edits to old large tool 
   expectIncludes(descriptor, "tool=\"bash\"", "offload-old tool metadata");
   expectIncludes(notifications.at(-1) ?? "", "offloaded 2 old tool result(s)", "apply summary");
 
-  const search = tools.get("recall_search");
-  const found = await search.execute("cmd-search", { query: "ART_OLD_ONE" }, undefined, undefined, ctx);
+  const search = tools.get("recall");
+  const found = await search.execute("cmd-search", { action: "search", query: "ART_OLD_ONE" }, undefined, undefined, ctx);
   const foundText = found.content.map((block: any) => block.text).join("\n");
   expectIncludes(foundText, "artifact=art_", "old artifact search hit");
   assert(found.details.artifacts.length >= 1, "old artifact not indexed");
@@ -762,11 +758,11 @@ await check("rebuilds artifact index from session descriptors after DB deletion"
   const second = createHarness();
   const secondCtx = createCtx(sessionId, () => entries);
   for (const handler of second.handlers.get("session_start") ?? []) await handler({}, secondCtx);
-  const search = second.tools.get("recall_search");
-  const toolHit = await search.execute("rs-1", { query: "REBUILD_TOOL_MARKER" }, undefined, undefined, secondCtx);
+  const search = second.tools.get("recall");
+  const toolHit = await search.execute("rs-1", { action: "search", query: "REBUILD_TOOL_MARKER" }, undefined, undefined, secondCtx);
   const toolTextOut = toolHit.content.map((block: any) => block.text).join("\n");
   expectIncludes(toolTextOut, `chars=${toolText.length}`, "tool artifact rebuilt");
-  const editHit = await search.execute("rs-2", { query: "REBUILD_EDIT_MARKER" }, undefined, undefined, secondCtx);
+  const editHit = await search.execute("rs-2", { action: "search", query: "REBUILD_EDIT_MARKER" }, undefined, undefined, secondCtx);
   const editTextOut = editHit.content.map((block: any) => block.text).join("\n");
   expectIncludes(editTextOut, `chars=${editText.length}`, "context_edit artifact rebuilt");
   assert(toolHit.details.artifacts.length === 1 && editHit.details.artifacts.length === 1, "rebuilt artifact details missing");

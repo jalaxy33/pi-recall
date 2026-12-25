@@ -14,7 +14,7 @@ From GitHub:
 pi install git:github.com/jalaxy33/pi-recall
 ```
 
-Requires Pi and Node.js 22.19 or newer. After installing, run `/reload` in existing sessions or start a new session. Verify tools after reload with `recall_search` / `recall_read` in the tool list.
+Requires Pi and Node.js 22.19 or newer. After installing, run `/reload` in existing sessions or start a new session. Verify the `recall` tool after reload.
 
 ## Config
 
@@ -44,23 +44,24 @@ Other environment variables:
 
 ## Tools
 
-### `recall_search`
+### `recall`
 
 ```text
-recall_search(query, role?, limit?, max_chars?)
+recall({ action: "search", query, role?, limit?, max_chars? })
+recall({ action: "get", entry_id, before?, after?, max_chars? })
 ```
 
-Searches the current session's indexed entries and offloaded artifacts.
+- `action=search`: searches the current session's indexed entries and offloaded artifacts. Results include `entry_id` (for entries) or `artifact` id/path/match line (for artifacts), plus snippets. When both match, both get result slots.
+- `action=get`: reads exact indexed entry text by `entry_id`, optionally including up to 5 neighboring entries. Truncates to `max_chars` with an explicit remaining-character notice.
+- For artifact line ranges, use the built-in `read` tool with the returned path/offset/limit.
 
-Results include `entry_id` (for entries) or `artifact` id/path/match line (for artifacts), plus snippets. When both entries and artifacts match, both get result slots. Use `recall_read` for entries and the built-in `read` tool for artifact line ranges.
-
-### `recall_read`
+### Explicit prompt: `/recall`
 
 ```text
-recall_read(entry_id, before?, after?, max_chars?)
+/recall <query>
 ```
 
-Reads exact indexed entry text, optionally including up to 5 neighboring entries. Truncates to `max_chars` with an explicit remaining-character notice.
+Expands a prompt that tells the model to search the current session with `recall` and read the exact hits. Optional arguments default to the current conversation's earlier details. Run `/reload` after installing or updating the package.
 
 ## Command: `/recall-offload`
 
@@ -100,12 +101,12 @@ Important:
 Ask the model naturally about the earlier detail, or explicitly:
 
 ```text
-Use recall_search to find the earlier error, then recall_read the entry for exact text.
+Use recall action=search to find the earlier error, then recall action=get for exact text.
 ```
 
 ### Inspect an offloaded artifact
 
-`recall_search` returns something like:
+`recall action=search` returns something like:
 
 ```text
 artifact=art_... tool=bash path=/.../artifacts/art_....txt chars=20803 lines=401 line=200
@@ -128,7 +129,7 @@ read(path=/.../artifacts/art_....txt, offset=197, limit=7)
 
 ### `nothing to offload`
 
-All over-threshold tool results in the current projection were already replaced by descriptors, or none exceed the threshold. Check with `recall_search` before lowering the threshold. Lowering below 6000 creates many descriptors; `6000` is a reasonable aggressive setting.
+All over-threshold tool results in the current projection were already replaced by descriptors, or none exceed the threshold. Check with `recall action=search` before lowering the threshold. Lowering below 6000 creates many descriptors; `6000` is a reasonable aggressive setting.
 
 ### A search returns no artifact
 
@@ -144,4 +145,4 @@ Config is loaded at extension startup. Run `/reload` after editing `~/.pi/agent/
 
 ### Old sessions mention `history_search` / `history_read`
 
-Those are historical transcripts from before the rename. The active tools are `recall_search` / `recall_read`; old text is harmless history.
+Those are historical transcripts from before the rename. The active tool is `recall` with `action=search` / `action=get`; old text is harmless history.

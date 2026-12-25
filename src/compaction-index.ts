@@ -85,7 +85,7 @@ export function buildCompactionEvidence(
     `Compaction hid ${omitted.length} earlier raw entries ` +
     `(from entry ${first.id}${first.timestamp ? ` at ${first.timestamp}` : ""} ` +
     `to entry ${last.id}${last.timestamp ? ` at ${last.timestamp}` : ""}).\n` +
-    `Original history remains searchable with recall_search and readable with recall_read; ` +
+    `Original history remains searchable with recall (action="search") and readable with recall (action="get"); ` +
     `use those tools for exact text before relying on the summary.\n`;
   const footer =
     recentUserMessages.length > 0
@@ -106,7 +106,7 @@ export function buildCompactionEvidence(
       body = candidateBody;
     }
     if (lines.length === 0) {
-      body = "Recent user messages omitted to keep this index small; search raw history with recall_search.\n";
+      body = 'Recent user messages omitted to keep this index small; search raw history with recall (action="search").\n';
     }
   }
 

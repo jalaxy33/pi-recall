@@ -39,14 +39,14 @@ The model is stateless; every request is a handoff from previous state to a new 
 
 1. pi persists user/assistant/tool entries.
 2. Extension incrementally indexes new entries on `session_start`, `turn_end`, `session_compact`, `session_tree` (never during a tool call, so searches do not echo the in-flight call).
-3. Model may call `recall_search` / `recall_read` on demand.
+3. Model may call `recall` with `action=search` or `action=get` on demand.
 
 ### Large tool result
 
 1. A top-level `tool_result` over `offloadThresholdChars` (default 8000) is written verbatim to an artifact file.
 2. The tool result content stored in the session becomes an `<artifact ...>` descriptor with id, tool, chars, lines, sha256, path, input summary, and head/tail preview.
 3. Full artifact text is inserted into the session's artifact FTS table.
-4. Model finds it with `recall_search` (artifact hits include path and match line) and reads exact lines with the built-in `read` tool.
+4. Model finds it with `recall` `action=search` (artifact hits include path and match line) and reads exact lines with the built-in `read` tool.
 
 Nested `tool_result`s (`parentToolCallId` set) are not offloaded, so codemode scripts still receive complete nested results.
 
@@ -104,7 +104,7 @@ Files are read from disk, checked against `sha256` when present, and skipped if 
 
 - **Tool output dominates growth**: 65–86% of context characters in long local sessions came from bash/codemode results, so offloading tool results is higher leverage than changing the summarizer.
 - **Descriptor cost sets the floor**: descriptors are ~2290 chars (~650 tokens); offloading below ~6000 chars has weak net benefit. 8000 captures ~63% of tool-result characters from ~16% of results on local sessions.
-- **Don't index during tool calls**: indexing at `turn_end` / lifecycle boundaries instead of inside `recall_search` removed latency spikes and self-echo results.
+- **Don't index during tool calls**: indexing at `turn_end` / lifecycle boundaries instead of inside a `recall` call removed latency spikes and self-echo results.
 - **Old-context shrinking must be explicit**: one checkpoint apply is one cache rebuild; automatic per-turn rewrite would thrash the cache.
 - **Artifact FTS must be rebuildable**: storing descriptors in JSONL/context edits is not enough for search recovery; descriptors must carry id/path/sha/lines and rebuild reads files back.
 - **Short CJK queries need ranking**: trigram FTS cannot match <3-char queries; LIKE fallback returns recent results without relevance ranking.

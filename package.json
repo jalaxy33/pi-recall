@@ -1,6 +1,6 @@
 {
   "name": "@jalaxy33/pi-recall",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Per-session local history, tool-result offload, and context recall tools for Pi",
   "license": "MIT",
   "type": "module",
@@ -10,6 +10,7 @@
   "files": [
     "src",
     "docs",
+    "prompts",
     "README.md",
     "LICENSE"
   ],
@@ -40,6 +41,9 @@
   "pi": {
     "extensions": [
       "./src/index.ts"
+    ],
+    "prompts": [
+      "./prompts/recall.md"
     ]
   },
   "peerDependencies": {

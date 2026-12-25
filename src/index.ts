@@ -137,44 +137,43 @@ function offloadHelp(defaults: OffloadDefaults): string {
   );
 }
 
-const searchSchema = Type.Object({
-  query: Type.String({
-    description: "1-3 distinctive keywords or a short phrase.",
+const recallSchema = Type.Object({
+  action: Type.Union([Type.Literal("search"), Type.Literal("get")], {
+    description: "search: find entries/artifacts; get: read one entry by entry_id.",
   }),
+  query: Type.Optional(
+    Type.String({
+      description: "search: 1-3 distinctive keywords or a short phrase.",
+    }),
+  ),
+  entry_id: Type.Optional(
+    Type.String({
+      description: "get: entry ID from action=search.",
+    }),
+  ),
   role: Type.Optional(
     Type.String({
-      description: "Optional role filter, e.g. user, assistant, toolResult.",
+      description: "search: optional role filter, e.g. user, assistant, toolResult.",
     }),
   ),
   limit: Type.Optional(
     Type.Number({
-      description: "Max results. Default 5, max 20.",
+      description: "search: max results 1-20, default 5.",
     }),
   ),
-  max_chars: Type.Optional(
-    Type.Number({
-      description: "Max chars per snippet. Default 600, max 4000.",
-    }),
-  ),
-});
-
-const readSchema = Type.Object({
-  entry_id: Type.String({
-    description: "Entry ID from recall_search.",
-  }),
   before: Type.Optional(
     Type.Number({
-      description: "Neighbor entries before target. Default 0, max 5.",
+      description: "get: neighbor entries before target, max 5.",
     }),
   ),
   after: Type.Optional(
     Type.Number({
-      description: "Neighbor entries after target. Default 0, max 5.",
+      description: "get: neighbor entries after target, max 5.",
     }),
   ),
   max_chars: Type.Optional(
     Type.Number({
-      description: "Max total chars. Default 8000, max 20000.",
+      description: "search: snippet max (default 600); get: total max (default 8000).",
     }),
   ),
 });
@@ -657,120 +656,123 @@ export default function recall(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "recall_search",
-    label: "History Search",
+    name: "recall",
+    label: "Recall",
     description:
-      "Search this session's indexed entries and offloaded artifacts. Returns snippets with entry_id or artifact path.",
-    promptSnippet: "Search this session's past history and artifacts",
+      "Search this session's raw history and offloaded artifacts (action=search), including entries hidden by compaction, or read an exact entry by entry_id (action=get). For artifact path hits use the built-in read tool.",
+    promptSnippet: "Search session history or get an exact entry by id",
     promptGuidelines: [
-      "Use recall_search for missing past details; use recall_read on entry_id or read on artifact path for exact text.",
+      "Use recall for earlier details missing from context or summary; do not answer from memory.",
     ],
-    parameters: searchSchema,
-    async execute(_toolCallId, params: Static<typeof searchSchema>, _signal, _onUpdate, ctx) {
+    parameters: recallSchema,
+    async execute(_toolCallId, params: Static<typeof recallSchema>, _signal, _onUpdate, ctx) {
       const sessionId = ctx.sessionManager.getSessionId();
-      const store = getStore(sessionId);
-      const limit = Math.min(20, Math.max(1, Math.floor(params.limit ?? 5)));
-      const events = store.search({
-        query: params.query,
-        sessionId,
-        role: params.role,
-        limit,
-        maxChars: params.max_chars,
-      });
-      const artifacts = store.searchArtifacts({
-        query: params.query,
-        sessionId,
-        role: params.role,
-        limit,
-        maxChars: params.max_chars,
-      });
-      const total = events.length + artifacts.length;
-      if (total === 0) {
+      if (params.action === "search") {
+        const query = params.query?.trim();
+        if (!query) {
+          throw new Error("recall action=search requires query");
+        }
+        const store = getStore(sessionId);
+        const limit = Math.min(20, Math.max(1, Math.floor(params.limit ?? 5)));
+        const events = store.search({
+          query,
+          sessionId,
+          role: params.role,
+          limit,
+          maxChars: params.max_chars,
+        });
+        const artifacts = store.searchArtifacts({
+          query,
+          sessionId,
+          role: params.role,
+          limit,
+          maxChars: params.max_chars,
+        });
+        const total = events.length + artifacts.length;
+        if (total === 0) {
+          return {
+            content: [{ type: "text", text: "No matching history entries in this session." }],
+            details: { results: [], artifacts: [], totalEvents: 0, totalArtifacts: 0 },
+          };
+        }
+        // Keep artifact hits visible when both entries and artifacts match.
+        const eventQuota = events.length > 0 && artifacts.length > 0 ? Math.ceil(limit / 2) : limit;
+        const takeEvents = events.slice(0, Math.min(events.length, eventQuota));
+        const takeArtifacts = artifacts.slice(0, Math.max(0, limit - takeEvents.length));
+        const remaining = limit - takeEvents.length - takeArtifacts.length;
+        if (remaining > 0 && takeEvents.length < events.length) {
+          takeEvents.push(...events.slice(takeEvents.length, takeEvents.length + remaining));
+        }
+        const lines: string[] = [];
+        let index = 1;
+        for (const hit of takeEvents) {
+          const tool = hit.toolName ? ` tool=${hit.toolName}` : "";
+          lines.push(
+            [
+              `[${index++}] entry=${hit.entryId} seq=${hit.seq} ` +
+                `time=${hit.timestamp ?? "-"} role=${hit.role}${tool}`,
+              hit.snippet,
+            ].join("\n"),
+          );
+        }
+        for (const hit of takeArtifacts) {
+          const line = hit.matchLine ? ` line=${hit.matchLine}` : "";
+          lines.push(
+            [
+              `[${index++}] artifact=${hit.artifactId} tool=${hit.toolName} path=${hit.path} ` +
+                `chars=${hit.chars} lines=${hit.lines}${line}`,
+              hit.snippet,
+              `Use read({path, offset, limit}) for exact artifact lines.`,
+            ].join("\n"),
+          );
+        }
+        const header =
+          `Found ${events.length} entry result(s) and ${artifacts.length} artifact result(s); ` +
+          `showing ${takeEvents.length + takeArtifacts.length}. ` +
+          `Use recall with action="get" for entry_id or read for artifact path.\n\n`;
         return {
-          content: [{ type: "text", text: "No matching history entries in this session." }],
-          details: { results: [], artifacts: [], totalEvents: 0, totalArtifacts: 0 },
+          content: [{ type: "text", text: header + lines.join("\n\n") }],
+          details: {
+            results: takeEvents,
+            artifacts: takeArtifacts,
+            totalEvents: events.length,
+            totalArtifacts: artifacts.length,
+          },
         };
       }
-      // Keep artifact hits visible when both entries and artifacts match.
-      const eventQuota = events.length > 0 && artifacts.length > 0 ? Math.ceil(limit / 2) : limit;
-      const takeEvents = events.slice(0, Math.min(events.length, eventQuota));
-      const takeArtifacts = artifacts.slice(0, Math.max(0, limit - takeEvents.length));
-      const remaining = limit - takeEvents.length - takeArtifacts.length;
-      if (remaining > 0 && takeEvents.length < events.length) {
-        takeEvents.push(...events.slice(takeEvents.length, takeEvents.length + remaining));
-      }
-      const lines: string[] = [];
-      let index = 1;
-      for (const hit of takeEvents) {
-        const tool = hit.toolName ? ` tool=${hit.toolName}` : "";
-        lines.push(
-          [
-            `[${index++}] entry=${hit.entryId} seq=${hit.seq} ` +
-              `time=${hit.timestamp ?? "-"} role=${hit.role}${tool}`,
-            hit.snippet,
-          ].join("\n"),
-        );
-      }
-      for (const hit of takeArtifacts) {
-        const line = hit.matchLine ? ` line=${hit.matchLine}` : "";
-        lines.push(
-          [
-            `[${index++}] artifact=${hit.artifactId} tool=${hit.toolName} path=${hit.path} ` +
-              `chars=${hit.chars} lines=${hit.lines}${line}`,
-            hit.snippet,
-            `Use read({path, offset, limit}) for exact artifact lines.`,
-          ].join("\n"),
-        );
-      }
-      const header =
-        `Found ${events.length} entry result(s) and ${artifacts.length} artifact result(s); ` +
-        `showing ${takeEvents.length + takeArtifacts.length}. ` +
-        `Use recall_read for entry_id or read for artifact path.\n\n`;
-      return {
-        content: [{ type: "text", text: header + lines.join("\n\n") }],
-        details: {
-          results: takeEvents,
-          artifacts: takeArtifacts,
-          totalEvents: events.length,
-          totalArtifacts: artifacts.length,
-        },
-      };
-    },
-  });
 
-  pi.registerTool({
-    name: "recall_read",
-    label: "History Read",
-    description:
-      "Read exact indexed entries by entry_id, optionally with neighboring entries.",
-    promptSnippet: "Read exact history entry by entry_id",
-    parameters: readSchema,
-    async execute(_toolCallId, params: Static<typeof readSchema>, _signal, _onUpdate, ctx) {
-      const sessionId = ctx.sessionManager.getSessionId();
-      const rows = getStore(sessionId).read({
-        sessionId,
-        entryId: params.entry_id,
-        before: params.before,
-        after: params.after,
-      });
-      const maxChars = Math.min(20000, Math.max(20, Math.floor(params.max_chars ?? 8000)));
-      const rendered = rows
-        .map((row) => {
-          const tool = row.toolName ? ` tool=${row.toolName}` : "";
-          return (
-            `[entry=${row.entryId} seq=${row.seq} time=${row.timestamp ?? "-"} ` +
-            `role=${row.role}${tool}]\n${row.text}`
-          );
-        })
-        .join("\n\n");
-      const result = truncateText(rendered, maxChars);
-      return {
-        content: [{ type: "text", text: result.text }],
-        details: {
-          entryIds: rows.map((row) => row.entryId),
-          truncated: result.truncated,
-        },
-      };
+      if (params.action === "get") {
+        const entryId = params.entry_id?.trim();
+        if (!entryId) {
+          throw new Error("recall action=get requires entry_id");
+        }
+        const rows = getStore(sessionId).read({
+          sessionId,
+          entryId,
+          before: params.before,
+          after: params.after,
+        });
+        const maxChars = Math.min(20000, Math.max(20, Math.floor(params.max_chars ?? 8000)));
+        const rendered = rows
+          .map((row) => {
+            const tool = row.toolName ? ` tool=${row.toolName}` : "";
+            return (
+              `[entry=${row.entryId} seq=${row.seq} time=${row.timestamp ?? "-"} ` +
+              `role=${row.role}${tool}]\n${row.text}`
+            );
+          })
+          .join("\n\n");
+        const result = truncateText(rendered, maxChars);
+        return {
+          content: [{ type: "text", text: result.text }],
+          details: {
+            entryIds: rows.map((row) => row.entryId),
+            truncated: result.truncated,
+          },
+        };
+      }
+
+      throw new Error("recall requires action=search or action=get");
     },
   });
 }
