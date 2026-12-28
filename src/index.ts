@@ -19,6 +19,14 @@ import { buildCompactionEvidence } from "./compaction-index.ts";
 import { loadRecallConfig } from "./config.ts";
 import { assertNodeRuntime } from "./content.ts";
 import { selectOldToolResults } from "./offload-old.ts";
+import {
+  countRawSession,
+  discoverRawSessions,
+  readRawSessionEntries,
+  readRawSessionEntry,
+  searchRawSession,
+  type RawSessionInfo,
+} from "./raw-history.ts";
 import { RecallStore, truncateText, type EventRow } from "./store.ts";
 import { entryToText } from "./text.ts";
 
@@ -140,8 +148,15 @@ function offloadHelp(defaults: OffloadDefaults): string {
 }
 
 const recallSchema = Type.Object({
-  action: Type.String({ enum: ["search", "get"] }),
-  query: Type.Optional(Type.String({ description: "required for search" })),
+  action: Type.String({ enum: ["search", "get", "count"] }),
+  scope: Type.Optional(
+    Type.String({
+      enum: ["current", "all"],
+      description: "all = explicit cross-session request",
+    }),
+  ),
+  session: Type.Optional(Type.String({ description: "source session id" })),
+  query: Type.Optional(Type.String({ description: "required for search/count" })),
   kind: Type.Optional(Type.String({ description: "filter: spill|tool_result|image|structured" })),
   tool: Type.Optional(Type.String({ description: "filter by tool name" })),
   entry_id: Type.Optional(Type.String({ description: "entry; with before/after" })),
@@ -161,6 +176,9 @@ export default function recall(pi: ExtensionAPI) {
   let store: RecallStore | undefined;
   let storeSessionId: string | undefined;
   let indexTimer: ReturnType<typeof setTimeout> | undefined;
+  const lazyQueue: RawSessionInfo[] = [];
+  const lazyQueued = new Set<string>();
+  let lazyTimer: ReturnType<typeof setTimeout> | undefined;
   let lastError = "";
 
   const getStore = (sessionId: string): RecallStore => {
@@ -174,6 +192,59 @@ export default function recall(pi: ExtensionAPI) {
       storeSessionId = sessionId;
     }
     return store;
+  };
+
+  const isTargetIndexFresh = (target: RawSessionInfo): boolean => {
+    const dir = sessionDir(target.sessionId);
+    if (!existsSync(join(dir, "index.sqlite"))) return false;
+    try {
+      const targetStore = new RecallStore(dir, { readOnly: true, eventsOnly: true });
+      try {
+        const meta = targetStore.getSessionMeta(target.sessionId);
+        return Boolean(
+          meta &&
+            meta.sessionFile === target.sessionFile &&
+            meta.rawSize === target.size &&
+            meta.rawMtimeMs === target.mtimeMs,
+        );
+      } finally {
+        targetStore.close();
+      }
+    } catch {
+      return false;
+    }
+  };
+
+  const processLazyQueue = (): void => {
+    lazyTimer = undefined;
+    const target = lazyQueue.shift();
+    if (!target) return;
+    try {
+      const rows = readRawSessionEntries(target);
+      const targetStore = new RecallStore(sessionDir(target.sessionId), { eventsOnly: true });
+      try {
+        targetStore.replaceEvents(target.sessionId, target.sessionFile, rows, {
+          cwd: target.cwd,
+          rawSize: target.size,
+          rawMtimeMs: target.mtimeMs,
+        });
+      } finally {
+        targetStore.close();
+      }
+    } catch {
+      // Background index failures keep raw fallback available; retry on a later query.
+    } finally {
+      lazyQueued.delete(target.sessionId);
+      if (lazyQueue.length > 0) lazyTimer = setTimeout(processLazyQueue, 0);
+    }
+  };
+
+  const enqueueLazyIndex = (target: RawSessionInfo): boolean => {
+    if (lazyQueued.has(target.sessionId)) return false;
+    lazyQueued.add(target.sessionId);
+    lazyQueue.push(target);
+    if (!lazyTimer) lazyTimer = setTimeout(processLazyQueue, 0);
+    return true;
   };
 
   const notifyError = (ctx: ExtensionContext, error: unknown) => {
@@ -387,6 +458,12 @@ export default function recall(pi: ExtensionAPI) {
       clearTimeout(indexTimer);
       indexTimer = undefined;
     }
+    if (lazyTimer) {
+      clearTimeout(lazyTimer);
+      lazyTimer = undefined;
+    }
+    lazyQueue.length = 0;
+    lazyQueued.clear();
     store?.close();
     store = undefined;
     storeSessionId = undefined;
@@ -654,7 +731,7 @@ export default function recall(pi: ExtensionAPI) {
     name: "recall",
     label: "Recall",
     description:
-      "Search session history and captured content, or read exact entries/records by id/cursor.",
+      "Search/count history and captured content; read exact entries/records by id/cursor.",
     promptSnippet: "Search raw session history or get exact entries and captured content records",
     promptGuidelines: [
       "Use recall for earlier details missing from context or summary; do not answer from memory.",
@@ -662,11 +739,177 @@ export default function recall(pi: ExtensionAPI) {
     parameters: recallSchema,
     async execute(_toolCallId, params: Static<typeof recallSchema>, _signal, _onUpdate, ctx) {
       const sessionId = ctx.sessionManager.getSessionId();
+      const sessionParam = params.session?.trim();
+      if (params.action === "count") {
+        const query = params.query?.trim();
+        if (!query) throw new Error("recall action=count requires query");
+        const scope = params.scope === "all" ? "all" : "current";
+        const store = getStore(sessionId);
+        let totalEntries = store.countEvents({
+          query,
+          sessionId,
+          role: params.role,
+        });
+        let totalRecords = store.countRecords({
+          query,
+          sessionId,
+          role: params.role,
+          kind: params.kind,
+          tool: params.tool,
+        });
+        const sessions: Array<{
+          session: string;
+          cwd: string | null;
+          entries: number;
+          records: number;
+          source: "current" | "indexed" | "raw";
+        }> = [];
+        let scannedSessions = 0;
+        let indexedSessions = 0;
+        let rawSessionsRead = 0;
+        let lazyQueuedCount = 0;
+
+        if (scope === "current") {
+          if (totalEntries + totalRecords > 0) {
+            sessions.push({
+              session: sessionId,
+              cwd: null,
+              entries: totalEntries,
+              records: totalRecords,
+              source: "current",
+            });
+          }
+        } else {
+          const rawSessions = discoverRawSessions();
+          const currentInfo = rawSessions.find((item) => item.sessionId === sessionId);
+          if (totalEntries + totalRecords > 0) {
+            sessions.push({
+              session: sessionId,
+              cwd: currentInfo?.cwd ?? null,
+              entries: totalEntries,
+              records: totalRecords,
+              source: "current",
+            });
+          }
+          const targets = rawSessions.filter((item) => item.sessionId !== sessionId);
+          scannedSessions = targets.length;
+          for (const target of targets) {
+            let usedIndex = false;
+            if (config.crossSessionScan === "lazy" && isTargetIndexFresh(target)) {
+              let targetStore: RecallStore | undefined;
+              try {
+                targetStore = new RecallStore(sessionDir(target.sessionId), { readOnly: true });
+                const entryCount = targetStore.countEvents({
+                  query,
+                  sessionId: target.sessionId,
+                  role: params.role,
+                });
+                const recordCount = targetStore.countRecords({
+                  query,
+                  sessionId: target.sessionId,
+                  role: params.role,
+                  kind: params.kind,
+                  tool: params.tool,
+                });
+                if (entryCount + recordCount > 0) {
+                  sessions.push({
+                    session: target.sessionId,
+                    cwd: target.cwd,
+                    entries: entryCount,
+                    records: recordCount,
+                    source: "indexed",
+                  });
+                  totalEntries += entryCount;
+                  totalRecords += recordCount;
+                }
+                indexedSessions++;
+                usedIndex = true;
+              } catch {
+                usedIndex = false;
+              } finally {
+                targetStore?.close();
+              }
+            }
+            if (!usedIndex && !params.kind && !params.tool) {
+              const rawCount = countRawSession(target, query, { role: params.role });
+              if (rawCount > 0) {
+                sessions.push({
+                  session: target.sessionId,
+                  cwd: target.cwd,
+                  entries: rawCount,
+                  records: 0,
+                  source: "raw",
+                });
+                totalEntries += rawCount;
+              }
+              rawSessionsRead++;
+              if (config.crossSessionScan === "lazy" && enqueueLazyIndex(target)) {
+                lazyQueuedCount++;
+              }
+            }
+          }
+        }
+
+        sessions.sort(
+          (a, b) =>
+            b.entries + b.records - (a.entries + a.records) ||
+            a.session.localeCompare(b.session),
+        );
+        const total = totalEntries + totalRecords;
+        if (total === 0) {
+          return {
+            content: [{ type: "text", text: "No matching history entries or content records." }],
+            details: {
+              action: "count",
+              totalEntries: 0,
+              totalRecords: 0,
+              total: 0,
+              sessions: [],
+              scope,
+              scannedSessions,
+              indexedSessions,
+              rawSessions: rawSessionsRead,
+              lazyQueued: lazyQueuedCount,
+            },
+          };
+        }
+        const scopeNote =
+          scope === "all"
+            ? ` (scope=all, sessions=${scannedSessions}, indexed=${indexedSessions}, ` +
+              `raw=${rawSessionsRead}${lazyQueuedCount ? `, lazyQueued=${lazyQueuedCount}` : ""})`
+            : "";
+        const lines = sessions.map(
+          (item) =>
+            `- session=${item.session}${item.cwd ? ` cwd=${item.cwd}` : ""} ` +
+            `entries=${item.entries} records=${item.records} source=${item.source}`,
+        );
+        const content =
+          `Found ${total} match(es): ${totalEntries} entry, ${totalRecords} record ` +
+          `across ${sessions.length} session(s)${scopeNote}.\n\n` +
+          lines.join("\n");
+        return {
+          content: [{ type: "text", text: content }],
+          details: {
+            action: "count",
+            totalEntries,
+            totalRecords,
+            total,
+            sessions,
+            scope,
+            scannedSessions,
+            indexedSessions,
+            rawSessions: rawSessionsRead,
+            lazyQueued: lazyQueuedCount,
+          },
+        };
+      }
+
       if (params.action === "search") {
         const query = params.query?.trim();
         if (!query) {
           throw new Error("recall action=search requires query");
         }
+        const scope = params.scope === "all" ? "all" : "current";
         const store = getStore(sessionId);
         const limit = Math.min(20, Math.max(1, Math.floor(params.limit ?? 5)));
         const events = store.search({
@@ -685,11 +928,100 @@ export default function recall(pi: ExtensionAPI) {
           limit,
           maxChars: params.max_chars,
         });
+
+        let scannedSessions = 0;
+        let indexedSessions = 0;
+        let rawSessionsRead = 0;
+        let lazyQueuedCount = 0;
+        if (scope === "all") {
+          const rawSessions = discoverRawSessions();
+          const currentInfo = rawSessions.find((item) => item.sessionId === sessionId);
+          if (currentInfo) {
+            for (const hit of events) {
+              hit.source = "indexed";
+              hit.cwd = currentInfo.cwd;
+              hit.sessionFile = currentInfo.sessionFile;
+            }
+            for (const hit of records) hit.cwd = currentInfo.cwd;
+          }
+          const targets = rawSessions.filter((item) => item.sessionId !== sessionId);
+          scannedSessions = targets.length;
+
+          for (const target of targets) {
+            let usedIndex = false;
+            if (config.crossSessionScan === "lazy" && isTargetIndexFresh(target)) {
+              let targetStore: RecallStore | undefined;
+              try {
+                targetStore = new RecallStore(sessionDir(target.sessionId), { readOnly: true });
+                const targetEvents = targetStore.search({
+                  query,
+                  sessionId: target.sessionId,
+                  role: params.role,
+                  limit,
+                  maxChars: params.max_chars,
+                });
+                const targetRecords = targetStore.searchRecords({
+                  query,
+                  sessionId: target.sessionId,
+                  role: params.role,
+                  kind: params.kind,
+                  tool: params.tool,
+                  limit,
+                  maxChars: params.max_chars,
+                });
+                for (const hit of targetEvents) {
+                  events.push({
+                    ...hit,
+                    source: "indexed",
+                    cwd: target.cwd,
+                    sessionFile: target.sessionFile,
+                  });
+                }
+                for (const hit of targetRecords) {
+                  records.push({ ...hit, source: "indexed", cwd: target.cwd });
+                }
+                indexedSessions++;
+                usedIndex = true;
+              } catch {
+                usedIndex = false;
+              } finally {
+                targetStore?.close();
+              }
+            }
+            if (!usedIndex && !params.kind && !params.tool) {
+              const rawHits = searchRawSession(target, query, {
+                role: params.role,
+                limit,
+                maxChars: params.max_chars,
+              });
+              events.push(...rawHits);
+              rawSessionsRead++;
+              if (config.crossSessionScan === "lazy" && enqueueLazyIndex(target)) {
+                lazyQueuedCount++;
+              }
+            }
+          }
+        }
+
         const total = events.length + records.length;
         if (total === 0) {
+          const text =
+            scope === "all"
+              ? "No matching history entries or content records in current or past sessions."
+              : "No matching history entries or content records in this session.";
           return {
-            content: [{ type: "text", text: "No matching history entries or content records in this session." }],
-            details: { results: [], records: [], totalEvents: 0, totalRecords: 0 },
+            content: [{ type: "text", text }],
+            details: {
+              results: [],
+              records: [],
+              totalEvents: 0,
+              totalRecords: 0,
+              scope,
+              scannedSessions,
+              indexedSessions,
+              rawSessions: rawSessionsRead,
+              lazyQueued: lazyQueuedCount,
+            },
           };
         }
         const eventQuota = events.length > 0 && records.length > 0 ? Math.ceil(limit / 2) : limit;
@@ -703,28 +1035,38 @@ export default function recall(pi: ExtensionAPI) {
         let index = 1;
         for (const hit of takeEvents) {
           const tool = hit.toolName ? ` tool=${hit.toolName}` : "";
+          const sessionPart =
+            scope === "all"
+              ? ` session=${hit.sessionId}${hit.source ? ` source=${hit.source}` : ""}`
+              : "";
           lines.push(
             [
               `[${index++}] entry=${hit.entryId} seq=${hit.seq} ` +
-                `time=${hit.timestamp ?? "-"} role=${hit.role}${tool}`,
+                `time=${hit.timestamp ?? "-"} role=${hit.role}${tool}${sessionPart}`,
               hit.snippet,
             ].join("\n"),
           );
         }
         for (const hit of takeRecords) {
           const line = hit.matchLine ? ` line=${hit.matchLine}` : "";
-          const source = hit.sourcePath ? ` source=spill` : "";
+          const source = hit.source ? ` source=${hit.source}` : "";
+          const sessionPart = scope === "all" ? ` session=${hit.sessionId}${source}` : "";
           lines.push(
             [
               `[${index++}] record=${hit.recordId} chunk_id=${hit.chunkId} kind=${hit.kind} ` +
-                `tool=${hit.toolName} chars=${hit.chars} lines=${hit.lines}${line}${source}`,
+                `tool=${hit.toolName} chars=${hit.chars} lines=${hit.lines}${line}${sessionPart}`,
               hit.snippet,
               `cursor=${hit.cursor}`,
             ].join("\n"),
           );
         }
+        const scopeNote =
+          scope === "all"
+            ? ` (scope=all, sessions=${scannedSessions}, indexed=${indexedSessions}, ` +
+              `raw=${rawSessionsRead}${lazyQueuedCount ? `, lazyQueued=${lazyQueuedCount}` : ""})`
+            : "";
         const header =
-          `Found ${events.length} entry result(s) and ${records.length} record result(s); ` +
+          `Found ${events.length} entry result(s) and ${records.length} record result(s)${scopeNote}; ` +
           `showing ${takeEvents.length + takeRecords.length}. ` +
           `Use recall with action="get" with entry_id, record_id, chunk_id, or cursor.\n\n`;
         return {
@@ -734,19 +1076,33 @@ export default function recall(pi: ExtensionAPI) {
             records: takeRecords,
             totalEvents: events.length,
             totalRecords: records.length,
+            scope,
+            scannedSessions,
+            indexedSessions,
+            rawSessions: rawSessionsRead,
+            lazyQueued: lazyQueuedCount,
           },
         };
       }
 
       if (params.action === "get") {
+        const targetSessionId =
+          sessionParam && sessionParam.length > 0 ? sessionParam : sessionId;
         const entryId = params.entry_id?.trim();
         if (entryId) {
-          const rows = getStore(sessionId).read({
-            sessionId,
-            entryId,
-            before: params.before,
-            after: params.after,
-          });
+          let rows;
+          if (targetSessionId !== sessionId) {
+            const info = discoverRawSessions().find((item) => item.sessionId === targetSessionId);
+            if (!info) throw new Error(`Raw session ${targetSessionId} was not found`);
+            rows = readRawSessionEntry(info, entryId, params.before, params.after);
+          } else {
+            rows = getStore(sessionId).read({
+              sessionId,
+              entryId,
+              before: params.before,
+              after: params.after,
+            });
+          }
           const maxChars = Math.min(100000, Math.max(20, Math.floor(params.max_chars ?? 8000)));
           const rendered = rows
             .map((row) => {
@@ -763,6 +1119,7 @@ export default function recall(pi: ExtensionAPI) {
             details: {
               entryIds: rows.map((row) => row.entryId),
               truncated: result.truncated,
+              sessionId: targetSessionId,
             },
           };
         }
@@ -773,53 +1130,73 @@ export default function recall(pi: ExtensionAPI) {
             "recall action=get requires entry_id, record_id, chunk_id, or cursor",
           );
         }
-        const result = getStore(sessionId).readRecord({
-          sessionId,
-          recordId,
-          chunkId: params.chunk_id,
-          cursor,
-          maxChars: params.max_chars,
-        });
-        if (result.base64 !== undefined) {
+        let readStore: RecallStore;
+        let closeAfter = false;
+        if (targetSessionId !== sessionId) {
+          const dir = sessionDir(targetSessionId);
+          if (!existsSync(join(dir, "index.sqlite"))) {
+            throw new Error(`Session ${targetSessionId} has no recall index`);
+          }
+          readStore = new RecallStore(dir, { readOnly: true });
+          closeAfter = true;
+        } else {
+          readStore = getStore(sessionId);
+        }
+        try {
+          const result = readStore.readRecord({
+            sessionId: targetSessionId,
+            recordId,
+            chunkId: params.chunk_id,
+            cursor,
+            maxChars: params.max_chars,
+          });
+          if (result.base64 !== undefined) {
+            const header =
+              `[record=${result.record.recordId} kind=${result.record.kind} ` +
+              `mime=${result.record.mime} bytes=${result.record.bytes}]`;
+            return {
+              content: [
+                { type: "text", text: header },
+                {
+                  type: "image" as const,
+                  data: result.base64,
+                  mimeType: result.mimeType ?? result.record.mime,
+                },
+              ],
+              details: {
+                recordId: result.record.recordId,
+                kind: result.record.kind,
+                mime: result.record.mime,
+                chunkId: result.chunkId,
+                sessionId: targetSessionId,
+              },
+            };
+          }
           const header =
             `[record=${result.record.recordId} kind=${result.record.kind} ` +
-            `mime=${result.record.mime} bytes=${result.record.bytes}]`;
+            `tool=${result.record.toolName} chunk_id=${result.chunkId} ` +
+            `chunk=${result.chunkIndex + 1}/${result.record.chunkCount}` +
+            (result.startLine > 0 ? ` line=${result.startLine}` : "") +
+            ` chars=${result.record.chars} lines=${result.record.lines}` +
+            (targetSessionId !== sessionId ? ` session=${targetSessionId}` : "") +
+            `]`;
+          const footer = result.nextCursor
+            ? `\n\n[... truncated; next_cursor=${result.nextCursor}]`
+            : "";
           return {
-            content: [
-              { type: "text", text: header },
-              {
-                type: "image" as const,
-                data: result.base64,
-                mimeType: result.mimeType ?? result.record.mime,
-              },
-            ],
+            content: [{ type: "text", text: `${header}\n${result.text ?? ""}${footer}` }],
             details: {
               recordId: result.record.recordId,
-              kind: result.record.kind,
-              mime: result.record.mime,
               chunkId: result.chunkId,
+              chunkIndex: result.chunkIndex,
+              truncated: result.truncated,
+              nextCursor: result.nextCursor,
+              sessionId: targetSessionId,
             },
           };
+        } finally {
+          if (closeAfter) readStore.close();
         }
-        const header =
-          `[record=${result.record.recordId} kind=${result.record.kind} ` +
-          `tool=${result.record.toolName} chunk_id=${result.chunkId} ` +
-          `chunk=${result.chunkIndex + 1}/${result.record.chunkCount}` +
-          (result.startLine > 0 ? ` line=${result.startLine}` : "") +
-          ` chars=${result.record.chars} lines=${result.record.lines}]`;
-        const footer = result.nextCursor
-          ? `\n\n[... truncated; next_cursor=${result.nextCursor}]`
-          : "";
-        return {
-          content: [{ type: "text", text: `${header}\n${result.text ?? ""}${footer}` }],
-          details: {
-            recordId: result.record.recordId,
-            chunkId: result.chunkId,
-            chunkIndex: result.chunkIndex,
-            truncated: result.truncated,
-            nextCursor: result.nextCursor,
-          },
-        };
       }
 
       throw new Error("recall requires action=search or action=get");

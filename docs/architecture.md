@@ -73,7 +73,7 @@ On `tool_result` (top-level calls only):
 5. Append chunks to segments, insert metadata, and return a context patch:
    - always attach `details.recallCapture` record summaries;
    - if the visible tool text exceeds `offloadThresholdChars`, replace content text with a small
-     `<recall-record id kind source tool chars lines>` descriptor (plus a short input summary) while
+     `<recall-record id kind source tool chars lines>` descriptor (plus a short get hint and input summary) while
      keeping non-text blocks and structured content. Descriptors contain no content previews or
      hashes; the full content is reached through `recall` search/get and cursor.
 
@@ -98,13 +98,17 @@ do not block the awaited `tool_result` hook:
 Single `recall` tool:
 
 ```text
-recall({ action: "search", query, kind?, tool?, role?, limit?, max_chars? })
-recall({ action: "get", entry_id?, record_id?, chunk_id?, cursor?, before?, after?, max_chars? })
+recall({ action: "search", query, kind?, tool?, role?, limit?, max_chars?, scope? })
+recall({ action: "count", query, kind?, tool?, role?, scope? })
+recall({ action: "get", entry_id?, record_id?, chunk_id?, cursor?, before?, after?, max_chars?, session? })
 ```
 
 - `search` combines entry hits (`entries_fts`) and content chunk hits (`chunks_fts`) with a result
   quota. Events hit via trigram FTS or LIKE fallback; record hits return record/chunk ids, source,
   match line, snippet, and an opaque cursor at the match byte offset.
+- `count` runs complete AND-term match counts across entries and distinct records without the
+  top-k limit or snippets; it returns per-session counts and follows the same `scope`/`raw`/`lazy`
+  source rules.
 - `get` reads an entry (`before`/`after` neighbors) or a content record. Record reads decode chunks
   from the cursor byte offset, concatenate until `max_chars`, and return `next_cursor` when more
   content remains.
@@ -132,9 +136,26 @@ recall({ action: "get", entry_id?, record_id?, chunk_id?, cursor?, before?, afte
 Deleting `index.sqlite` is safe: events rebuild from JSONL; record/chunk metadata rebuilds from
 segment headers; chunk FTS rebuilds from segments.
 
+## Cross-session read path
+
+Default `scope="current"` remains fully isolated. Explicit `scope="all"` on `recall action=search`
+adds a read-only cross-session pass:
+
+- Discover Pi raw sessions from `<agentDir>/sessions/**/*.jsonl` (or `PI_RECALL_SESSIONS_DIR`).
+- `crossSessionScan="raw"`: stream-parse raw JSONL and search entries only; no writes.
+- `crossSessionScan="lazy"` (default): use fresh per-session recall indexes read-only when
+  metadata matches the raw file (`session_file`, `raw_size`, `raw_mtime_ms`); otherwise scan raw
+  JSONL immediately and enqueue a background events-only per-session index rebuild.
+  Background work lives in the existing extension timer lifecycle and stops on `session_shutdown`.
+- Lazy indexing writes only `recall/sessions/<id>/index.sqlite` events/meta; it does not create
+  content segments or fabricate historical spills. No global cross-session index is created.
+- Cross-session `get` reads raw JSONL entries or opens target recall indexes with `readOnly: true`;
+  `session` selects the source session. Cursors/records require a source session.
+
 ## Non-goals
 
-- Cross-session memory or global indexing.
+- Cross-session memory injection or global cross-session indexing. Explicit read-only `scope="all"`
+  queries and lazy per-session event indexes are supported as described above.
 - Replacing Pi's default compaction summary.
 - Per-turn dynamic context assembly or rewriting.
 - Vector retrieval (keyword retrieval must be evaluated first).

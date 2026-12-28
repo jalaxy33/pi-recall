@@ -3,7 +3,7 @@
  * chunked content store, zstd codec, contentless chunk FTS, spill/image/
  * structured capture, cursor reads, rebuild, extension wiring and config.
  */
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,6 +18,12 @@ import {
   streamFileChunks,
 } from "../src/content.ts";
 import recall from "../src/index.ts";
+import {
+  discoverRawSessions,
+  readRawSessionEntries,
+  readRawSessionEntry,
+  searchRawSession,
+} from "../src/raw-history.ts";
 import {
   RecallStore,
   decodeCursor,
@@ -276,6 +282,80 @@ await check("indexes entries and searches English, Chinese, roles and neighbors"
   return "Chinese/English/role search, neighbors, truncation verified";
 });
 
+await check("counts events and distinct records with filters", async () => {
+  const dir = join(root, "count-store");
+  const store = new RecallStore(dir);
+  const rows: EventRow[] = [
+    {
+      sessionId: "count-sess",
+      entryId: "ce1",
+      parentId: null,
+      seq: 0,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      role: "user",
+      kind: "message",
+      toolName: null,
+      text: '<skill name="first-principles" location="/x/SKILL.md"> Run this breakdown',
+    },
+    {
+      sessionId: "count-sess",
+      entryId: "ce2",
+      parentId: "ce1",
+      seq: 1,
+      timestamp: "2026-01-01T00:00:01.000Z",
+      role: "assistant",
+      kind: "message",
+      toolName: null,
+      text: "assistant mentions first-principles",
+    },
+    {
+      sessionId: "count-sess",
+      entryId: "ce3",
+      parentId: "ce2",
+      seq: 2,
+      timestamp: "2026-01-01T00:00:02.000Z",
+      role: "user",
+      kind: "message",
+      toolName: null,
+      text: "短查询 token 中文",
+    },
+  ];
+  store.insertEvents("count-sess", "/tmp/count.jsonl", rows, 2);
+  assert(
+    store.countEvents({ query: '<skill name="first-principles"', sessionId: "count-sess", role: "user" }) === 1,
+    "FTS event count with punctuation/role failed",
+  );
+  assert(
+    store.countEvents({ query: "first-principles", sessionId: "count-sess" }) === 2,
+    "FTS event count failed",
+  );
+  assert(
+    store.countEvents({ query: "中文", sessionId: "count-sess" }) === 1,
+    "short event count fallback failed",
+  );
+
+  const big = Buffer.from("record count token CHUNK_COUNT_MARK " + "z".repeat(90000), "utf8");
+  store.insertRecord({
+    recordId: "rec_count_1",
+    sessionId: "count-sess",
+    toolCallId: "tc-count-1",
+    toolName: "bash",
+    kind: "spill",
+    mime: "text/plain",
+    searchable: true,
+    data: big,
+    createdAt: "2026-01-01T00:00:03.000Z",
+  });
+  store.indexPending("count-sess", 100);
+  assert(
+    store.countRecords({ query: "CHUNK_COUNT_MARK", sessionId: "count-sess", kind: "spill", tool: "bash" }) === 1,
+    "distinct multi-chunk record count failed",
+  );
+  assert(store.countRecords({ query: "CHUNK_COUNT_MARK", sessionId: "count-sess", tool: "read" }) === 0, "record tool filter failed");
+  store.close();
+  return "event/record count, role/kind/tool filter, short query and distinct chunk counting verified";
+});
+
 await check("captures spill, images and structured content; searches full text", async () => {
   const dir = join(root, "content-store");
   const sessionId = "sess-content";
@@ -302,6 +382,7 @@ await check("captures spill, images and structured content; searches full text",
   expectIncludes(capture.descriptor, "<recall-record ", "descriptor tag");
   expectIncludes(capture.descriptor, 'source="spill"', "descriptor source");
   expectIncludes(capture.descriptor, 'tool="bash"', "descriptor tool");
+  expectIncludes(capture.descriptor, 'get: recall action="get" record_id="', "descriptor get hint");
   assert(capture.descriptor.length < 400, `descriptor too large: ${capture.descriptor.length}`);
 
   for (const part of capture.records) {
@@ -873,13 +954,310 @@ await check("fork copies content segments from the previous session", async () =
   return "fork copied segments and rebuilt searchable/readable record";
 });
 
+function writeRawSession(filePath: string, sessionId: string, cwd: string, entries: Array<{ role: string; text: string }>): void {
+  mkdirSync(join(filePath, ".."), { recursive: true });
+  const lines = [
+    JSON.stringify({
+      type: "session",
+      version: 3,
+      id: sessionId,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      cwd,
+    }),
+  ];
+  entries.forEach((item, index) => {
+    lines.push(
+      JSON.stringify({
+        type: "message",
+        id: `${sessionId}-e${index}`,
+        parentId: index === 0 ? null : `${sessionId}-e${index - 1}`,
+        timestamp: `2026-01-01T00:00:0${index}.000Z`,
+        message: {
+          role: item.role,
+          content: item.role === "assistant" ? [{ type: "text", text: item.text }] : item.text,
+          timestamp: index,
+        },
+      }),
+    );
+  });
+  writeFileSync(filePath, lines.join("\n") + "\n");
+}
+
+await check("discovers raw sessions, searches entries and reads neighbors", async () => {
+  const dir = join(root, "raw-sessions-unit");
+  writeRawSession(join(dir, "project", "a.jsonl"), "raw-a", "/tmp/proj-a", [
+    { role: "user", text: "我们的项目偏好：简洁回答 RAW_A_PREF" },
+    { role: "assistant", text: "收到，保持简洁 RAW_A_REPLY" },
+    { role: "user", text: "另一个话题 RAW_A_TAIL" },
+  ]);
+  writeRawSession(join(dir, "b.jsonl"), "raw-b", "/tmp/proj-b", [
+    { role: "user", text: "另外一个偏好 RAW_B_PREF" },
+  ]);
+  process.env.PI_RECALL_SESSIONS_DIR = dir;
+  const sessions = discoverRawSessions();
+  assert(sessions.length === 2, `expected 2 raw sessions, got ${sessions.length}`);
+  const a = sessions.find((item) => item.sessionId === "raw-a")!;
+  assert(a.cwd === "/tmp/proj-a", "raw session cwd wrong");
+  const rows = readRawSessionEntries(a);
+  assert(rows.length === 3 && rows[0].seq === 0 && rows[1].seq === 1, "raw entry seq wrong");
+  const hits = searchRawSession(a, "RAW_A_PREF", { limit: 5 });
+  assert(hits.length === 1, `raw search expected 1 hit, got ${hits.length}`);
+  assert(hits[0].entryId === "raw-a-e0" && hits[0].source === "raw", "raw hit wrong");
+  const neighbors = readRawSessionEntry(a, "raw-a-e1", 1, 1);
+  assert(neighbors.map((row) => row.entryId).join(",") === "raw-a-e0,raw-a-e1,raw-a-e2", "raw neighbors wrong");
+  delete process.env.PI_RECALL_SESSIONS_DIR;
+  return "discovery, cwd, seq, AND search, neighbor read verified";
+});
+
+await check("scope=all raw mode searches other sessions without writes", async () => {
+  const recallDir = join(root, "scope-raw-recall");
+  const sessionsDir = join(root, "scope-raw-sessions");
+  process.env.PI_RECALL_DIR = recallDir;
+  process.env.PI_RECALL_SESSIONS_DIR = sessionsDir;
+  process.env.PI_RECALL_CROSS_SESSION_SCAN = "raw";
+  writeRawSession(join(sessionsDir, "s.jsonl"), "raw-other", "/tmp/raw-other", [
+    { role: "user", text: "跨会话标记 RAW_ONLY_TOKEN_3141" },
+  ]);
+  const { handlers, tools } = createHarness();
+  const ctx: any = createCtx("sess-current-raw", () => []);
+  for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
+  const search = tools.get("recall");
+  const result = await search.execute(
+    "raw-search",
+    { action: "search", query: "RAW_ONLY_TOKEN_3141", scope: "all" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const text = result.content.map((block: any) => block.text).join("\n");
+  expectIncludes(text, "session=raw-other", "raw cross-session hit");
+  expectIncludes(text, "source=raw", "raw source label");
+  assert(result.details.scope === "all" && result.details.rawSessions === 1, "raw scope details wrong");
+  assert(!existsSync(join(recallDir, "raw-other")), "raw mode must not create recall cache");
+  const counted = await search.execute(
+    "raw-count",
+    { action: "count", query: "RAW_ONLY_TOKEN_3141", scope: "all" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert(counted.details.totalEntries === 1 && counted.details.total === 1, "raw count total wrong");
+  assert(counted.details.sessions[0].session === "raw-other" && counted.details.sessions[0].source === "raw", "raw count session wrong");
+  const got = await search.execute(
+    "raw-get",
+    { action: "get", entry_id: "raw-other-e0", session: "raw-other" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  expectIncludes(got.content.map((block: any) => block.text).join("\n"), "RAW_ONLY_TOKEN_3141", "raw cross get");
+  for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+  delete process.env.PI_RECALL_CROSS_SESSION_SCAN;
+  delete process.env.PI_RECALL_SESSIONS_DIR;
+  return "raw scope searched all JSONL and cross-session get without cache writes";
+});
+
+await check("scope=all lazy mode uses fresh index and backgrounds missing sessions", async () => {
+  const recallDir = join(root, "scope-lazy-recall");
+  const sessionsDir = join(root, "scope-lazy-sessions");
+  process.env.PI_RECALL_DIR = recallDir;
+  process.env.PI_RECALL_SESSIONS_DIR = sessionsDir;
+  process.env.PI_RECALL_CROSS_SESSION_SCAN = "lazy";
+  writeRawSession(join(sessionsDir, "new.jsonl"), "lazy-new", "/tmp/lazy-new", [
+    { role: "user", text: "新会话偏好 LAZY_NEW_MARK_882" },
+  ]);
+  writeRawSession(join(sessionsDir, "indexed.jsonl"), "lazy-indexed", "/tmp/lazy-indexed", [
+    { role: "user", text: "已索引会话 LAZY_INDEXED_MARK_441" },
+  ]);
+  const sessions = discoverRawSessions();
+  const indexedInfo = sessions.find((item) => item.sessionId === "lazy-indexed")!;
+  const indexedStore = new RecallStore(join(recallDir, "lazy-indexed"));
+  indexedStore.replaceEvents(
+    "lazy-indexed",
+    indexedInfo.sessionFile,
+    readRawSessionEntries(indexedInfo),
+    { cwd: indexedInfo.cwd, rawSize: indexedInfo.size, rawMtimeMs: indexedInfo.mtimeMs },
+  );
+  indexedStore.insertRecord({
+    recordId: "rec_lazy_record",
+    sessionId: "lazy-indexed",
+    toolCallId: "tc-lazy-record",
+    toolName: "bash",
+    kind: "spill",
+    mime: "text/plain",
+    searchable: true,
+    data: Buffer.from("LAZY_INDEXED_RECORD_771", "utf8"),
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  indexedStore.close();
+  const dbPath = join(recallDir, "lazy-indexed", "index.sqlite");
+  const mtimeBefore = statSync(dbPath).mtimeMs;
+
+  const { handlers, tools } = createHarness();
+  const ctx: any = createCtx("sess-current-lazy", () => []);
+  for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
+  const search = tools.get("recall");
+
+  const recordHit = await search.execute(
+    "lazy-record-search",
+    { action: "search", query: "LAZY_INDEXED_RECORD_771", scope: "all", kind: "spill" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  expectIncludes(recordHit.content.map((block: any) => block.text).join("\n"), "session=lazy-indexed", "indexed record hit");
+  const recordCount = await search.execute(
+    "lazy-record-count",
+    { action: "count", query: "LAZY_INDEXED_RECORD_771", scope: "all", kind: "spill" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert(recordCount.details.totalRecords === 1 && recordCount.details.totalEntries === 0, "cross-session record count wrong");
+  const recordId = recordHit.details.records[0].recordId;
+  const recordGet = await search.execute(
+    "lazy-record-get",
+    { action: "get", record_id: recordId, session: "lazy-indexed" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  expectIncludes(recordGet.content.map((block: any) => block.text).join("\n"), "LAZY_INDEXED_RECORD_771", "read-only cross record get");
+  assert(statSync(dbPath).mtimeMs === mtimeBefore, "read-only cross-session get modified target DB");
+
+  const first = await search.execute(
+    "lazy-first",
+    { action: "search", query: "LAZY_NEW_MARK_882", scope: "all" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  expectIncludes(first.content.map((block: any) => block.text).join("\n"), "session=lazy-new", "lazy raw fallback hit");
+  assert(first.details.lazyQueued >= 1, "missing session was not queued");
+
+  let becameIndexed = false;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const next = await search.execute(
+      "lazy-next",
+      { action: "search", query: "LAZY_NEW_MARK_882", scope: "all" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    if (next.details.indexedSessions >= 1 && next.details.rawSessions === 0) {
+      becameIndexed = next.content.map((block: any) => block.text).join("\n").includes("source=indexed");
+      break;
+    }
+  }
+  assert(becameIndexed, "lazy background index did not make session queryable via index");
+  const countAfter = await search.execute(
+    "lazy-count-after",
+    { action: "count", query: "LAZY_NEW_MARK_882", scope: "all" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert(countAfter.details.totalEntries === 1, "lazy indexed count wrong");
+  assert(countAfter.details.sessions[0].source === "indexed", "lazy indexed count source wrong");
+  assert(!existsSync(join(recallDir, "lazy-new", "content")), "lazy indexing must not create content segments");
+  for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+  delete process.env.PI_RECALL_CROSS_SESSION_SCAN;
+  delete process.env.PI_RECALL_SESSIONS_DIR;
+  return "fresh indexed DB read-only, missing session raw fallback + background events-only index verified";
+});
+
+await check("stale raw JSONL invalidates lazy index and rebuilds from raw", async () => {
+  const recallDir = join(root, "stale-recall");
+  const sessionsDir = join(root, "stale-sessions");
+  process.env.PI_RECALL_DIR = recallDir;
+  process.env.PI_RECALL_SESSIONS_DIR = sessionsDir;
+  process.env.PI_RECALL_CROSS_SESSION_SCAN = "lazy";
+  const rawFile = join(sessionsDir, "stale.jsonl");
+  writeRawSession(rawFile, "stale-sess", "/tmp/stale", [
+    { role: "user", text: "旧内容 STALE_OLD_MARK_101" },
+  ]);
+  const { handlers, tools } = createHarness();
+  const ctx: any = createCtx("sess-current-stale", () => []);
+  for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
+  const search = tools.get("recall");
+
+  const first = await search.execute(
+    "stale-1",
+    { action: "count", query: "STALE_OLD_MARK_101", scope: "all" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert(first.details.totalEntries === 1 && first.details.sessions[0].source === "raw", "initial stale raw count wrong");
+  let indexedOld = false;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const res = await search.execute(
+      "stale-wait",
+      { action: "count", query: "STALE_OLD_MARK_101", scope: "all" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    if (res.details.sessions[0]?.source === "indexed") {
+      indexedOld = true;
+      break;
+    }
+  }
+  assert(indexedOld, "initial lazy index did not complete");
+
+  // Append a new entry to the raw JSONL; size/mtime changes should invalidate the cached index.
+  const existing = (await import("node:fs")).readFileSync(rawFile, "utf8");
+  const newEntry = JSON.stringify({
+    type: "message",
+    id: "stale-sess-e1",
+    parentId: "stale-sess-e0",
+    timestamp: "2026-01-01T00:00:01.000Z",
+    message: { role: "user", content: "新内容 STALE_NEW_MARK_202", timestamp: 1 },
+  });
+  (await import("node:fs")).writeFileSync(rawFile, `${existing}${newEntry}\n`);
+
+  const stale = await search.execute(
+    "stale-2",
+    { action: "count", query: "STALE_NEW_MARK_202", scope: "all" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert(stale.details.totalEntries === 1 && stale.details.sessions[0].source === "raw", "stale fallback did not use raw");
+  assert(stale.details.lazyQueued >= 1, "stale session was not queued for rebuild");
+
+  let rebuilt = false;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const res = await search.execute(
+      "stale-wait-2",
+      { action: "count", query: "STALE_NEW_MARK_202", scope: "all" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    if (res.details.sessions[0]?.source === "indexed" && res.details.totalEntries === 1) {
+      rebuilt = true;
+      break;
+    }
+  }
+  assert(rebuilt, "stale raw JSONL rebuild did not finish");
+  for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+  delete process.env.PI_RECALL_CROSS_SESSION_SCAN;
+  delete process.env.PI_RECALL_SESSIONS_DIR;
+  return "raw size/mtime change invalidates lazy index, falls back raw, rebuilds indexed copy";
+});
+
 await check("loads persisted config and honors env override", async () => {
   const configPath = join(root, "config-test.json");
   process.env.PI_RECALL_CONFIG = configPath;
   delete process.env.PI_RECALL_OFFLOAD_CHARS;
-  writeFileSync(configPath, JSON.stringify({ $schema: "https://example.invalid/schema.json", offloadThresholdChars: 12000, offloadKeepRecent: 4 }));
+  writeFileSync(configPath, JSON.stringify({ $schema: "https://example.invalid/schema.json", offloadThresholdChars: 12000, offloadKeepRecent: 4, crossSessionScan: "raw" }));
   const fromFile = loadRecallConfig();
   assert(fromFile.offloadThresholdChars === 12000 && fromFile.offloadKeepRecent === 4, "file config load failed");
+  assert(fromFile.crossSessionScan === "raw", "crossSessionScan not loaded from config");
   process.env.PI_RECALL_OFFLOAD_CHARS = "16000";
   assert(loadRecallConfig().offloadThresholdChars === 16000, "env override failed");
   delete process.env.PI_RECALL_OFFLOAD_CHARS;
@@ -887,7 +1265,9 @@ await check("loads persisted config and honors env override", async () => {
   const disabled = loadRecallConfig();
   assert(disabled.offloadThresholdChars === 0 && disabled.offloadKeepRecent === 4, "disable/fallback failed");
   writeFileSync(configPath, "{not json");
-  assert(loadRecallConfig().offloadThresholdChars === 4000, "malformed fallback failed");
+  const malformedConfig = loadRecallConfig();
+  assert(malformedConfig.offloadThresholdChars === 4000, "malformed fallback failed");
+  assert(malformedConfig.crossSessionScan === "lazy", "crossSessionScan default fallback failed");
   return "file config, env override, zero disable, malformed fallback verified";
 });
 

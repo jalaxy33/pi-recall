@@ -26,6 +26,7 @@ for editor validation/completion.
 |---|---|---|
 | `offloadThresholdChars` | `4000` | replace larger tool results in context; `0` disables context replacement but still captures spills/images/structured content |
 | `offloadKeepRecent` | `4` | default `--keep-recent` for `/recall-offload` |
+| `crossSessionScan` | `lazy` | `raw` scans JSONL only; `lazy` scans JSONL for missing/stale sessions and builds per-session event indexes in background |
 
 Precedence for threshold: `/recall-offload` arguments > `PI_RECALL_OFFLOAD_CHARS` > config > defaults.
 
@@ -34,19 +35,27 @@ Environment:
 - `PI_RECALL_DIR`: override storage base directory.
 - `PI_RECALL_CONFIG`: override config path.
 - `PI_RECALL_OFFLOAD_CHARS`: override threshold.
+- `PI_RECALL_CROSS_SESSION_SCAN`: override `raw`/`lazy` cross-session scanning.
+- `PI_RECALL_SESSIONS_DIR`: override raw Pi sessions directory for discovery.
 
 ## Tools
 
 ### `recall`
 
 ```text
-recall({ action: "search", query, kind?, tool?, role?, limit?, max_chars? })
-recall({ action: "get", entry_id?, record_id?, chunk_id?, cursor?, before?, after?, max_chars? })
+recall({ action: "search", query, kind?, tool?, role?, limit?, max_chars?, scope? })
+recall({ action: "count", query, kind?, tool?, role?, scope? })
+recall({ action: "get", entry_id?, record_id?, chunk_id?, cursor?, before?, after?, max_chars?, session? })
 ```
 
 - `action=search`: searches current-session entries and captured content chunks. Limits: `limit`
   1–20 default 5; `max_chars` snippet 200–4000 default 600. Results include entry hits and
   record/chunk hits with `record_id`, `chunk_id`, line/source metadata, and a `cursor`.
+- `action=count`: complete count of matching entries and distinct records, with per-session
+  breakdown. It uses AND term matching, ignores `limit`, returns no snippets, and supports
+  `role`/`kind`/`tool` plus `scope="all"` (raw/lazy rules apply). Use it for questions like
+  “统计所有历史里 first-principles 出现几次”; for skill invocations combine `role: "user"` with
+  the exact marker query, e.g. `query: "<skill name=\"first-principles\""`.
 - `action=get`:
   - `entry_id` reads exact entry text with optional `before`/`after` neighbors (max 5);
   - `record_id` reads captured content from the start;
@@ -54,7 +63,11 @@ recall({ action: "get", entry_id?, record_id?, chunk_id?, cursor?, before?, afte
   - `cursor` continues from a search hit or previous truncation;
   - `max_chars` total output 20–100000 default 8000; truncation returns `next_cursor`.
 - Image records return an image content block; structured JSON records are searchable/readable text.
-- There is no `session_id` parameter; retrieval is always scoped to the current session.
+- `scope` defaults to `"current"`. `scope: "all"` searches other Pi sessions read-only across
+  raw JSONL; `crossSessionScan` controls whether missing/stale per-session event indexes are built
+  lazily in the background (`lazy`) or never written (`raw`). No global index is created.
+- `session` on `action=get` selects the source session from a `scope="all"` hit. A raw JSONL entry
+  can be read for any historical session; record/cursor reads need that session's recall index.
 
 ### Explicit prompt: `/recall`
 
@@ -64,6 +77,18 @@ recall({ action: "get", entry_id?, record_id?, chunk_id?, cursor?, before?, afte
 
 Expands a prompt instructing the model to search with `recall` and read the exact hits. Without
 arguments it asks for earlier details from the current conversation.
+
+### Cross-session query example
+
+```text
+recall({ action: "search", query: "我的偏好", scope: "all", limit: 10 })
+recall({ action: "count", query: "first-principles", role: "user", scope: "all" })
+recall({ action: "get", entry_id: "raw-entry-id", session: "<source-session-id>" })
+```
+
+Only use `scope: "all"` when the user explicitly asks to review past sessions/history. `raw` mode
+never creates caches for other sessions; `lazy` mode creates only per-session derived event indexes
+(`index.sqlite`) in the background, never content segments and never a global cross-session index.
 
 ## Command: `/recall-offload`
 

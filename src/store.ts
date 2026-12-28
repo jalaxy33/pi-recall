@@ -44,6 +44,9 @@ export interface SearchHit {
   kind: string;
   toolName: string | null;
   snippet: string;
+  source?: "raw" | "indexed";
+  sessionFile?: string;
+  cwd?: string | null;
 }
 
 export interface ReadOptions {
@@ -125,6 +128,8 @@ export interface RecordHit {
   matchLine: number | null;
   cursor: string;
   indexed: boolean;
+  source?: "indexed";
+  cwd?: string | null;
 }
 
 export interface ReadRecordOptions {
@@ -284,21 +289,46 @@ function toRecord(row: Record<string, unknown>): RecordRow {
   };
 }
 
+function ensureColumn(
+  db: DatabaseSync,
+  table: string,
+  column: string,
+  definition: string,
+): void {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
+  if (!rows.some((row) => row.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
 export class RecallStore {
+  readonly readOnly: boolean;
   private readonly db: DatabaseSync;
-  private readonly content: ContentStore;
+  private readonly content: ContentStore | undefined;
   readonly sessionDir: string;
 
-  constructor(sessionDir: string) {
+  constructor(
+    sessionDir: string,
+    options: { readOnly?: boolean; eventsOnly?: boolean } = {},
+  ) {
     this.sessionDir = sessionDir;
+    this.readOnly = Boolean(options.readOnly);
+    const dbPath = join(sessionDir, "index.sqlite");
+    if (this.readOnly) {
+      this.content = options.eventsOnly
+        ? undefined
+        : new ContentStore(sessionDir, { readOnly: true });
+      this.db = new DatabaseSync(dbPath, { readOnly: true });
+      return;
+    }
+
     mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
     try {
       chmodSync(sessionDir, 0o700);
     } catch {
       // best-effort on platforms with restricted file modes
     }
-    this.content = new ContentStore(sessionDir);
-    const dbPath = join(sessionDir, "index.sqlite");
+    this.content = options.eventsOnly ? undefined : new ContentStore(sessionDir);
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
     this.db.exec(`
@@ -386,8 +416,11 @@ export class RecallStore {
         content='',
         tokenize='trigram'
       );
-      PRAGMA user_version = 2;
+      PRAGMA user_version = 3;
     `);
+    ensureColumn(this.db, "sessions", "cwd", "TEXT");
+    ensureColumn(this.db, "sessions", "raw_size", "INTEGER");
+    ensureColumn(this.db, "sessions", "raw_mtime_ms", "INTEGER");
     for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
       try {
         chmodSync(path, 0o600);
@@ -398,7 +431,7 @@ export class RecallStore {
   }
 
   close(): void {
-    this.content.close();
+    this.content?.close();
     this.db.close();
   }
 
@@ -452,6 +485,91 @@ export class RecallStore {
     }
   }
 
+  replaceEvents(
+    sessionId: string,
+    sessionFile: string,
+    rows: EventRow[],
+    meta: { cwd?: string | null; rawSize?: number | null; rawMtimeMs?: number | null } = {},
+  ): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM events WHERE session_id = ?").run(sessionId);
+      const insert = this.db.prepare(`
+        INSERT OR IGNORE INTO events
+          (session_id, entry_id, parent_id, seq, timestamp, role, kind, tool_name, text)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const row of rows) {
+        insert.run(
+          row.sessionId,
+          row.entryId,
+          row.parentId,
+          row.seq,
+          row.timestamp,
+          row.role,
+          row.kind,
+          row.toolName,
+          row.text,
+        );
+      }
+      this.db
+        .prepare(`
+          INSERT INTO sessions (session_id, session_file, last_seq, updated_at, cwd, raw_size, raw_mtime_ms)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(session_id) DO UPDATE SET
+            session_file = excluded.session_file,
+            last_seq = excluded.last_seq,
+            updated_at = excluded.updated_at,
+            cwd = excluded.cwd,
+            raw_size = excluded.raw_size,
+            raw_mtime_ms = excluded.raw_mtime_ms
+        `)
+        .run(
+          sessionId,
+          sessionFile,
+          rows.length - 1,
+          new Date().toISOString(),
+          meta.cwd ?? null,
+          meta.rawSize ?? null,
+          meta.rawMtimeMs ?? null,
+        );
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  getSessionMeta(sessionId: string): {
+    sessionFile: string | null;
+    lastSeq: number;
+    cwd: string | null;
+    rawSize: number | null;
+    rawMtimeMs: number | null;
+  } | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT session_file, last_seq, cwd, raw_size, raw_mtime_ms FROM sessions WHERE session_id = ?",
+      )
+      .get(sessionId) as
+      | {
+          session_file: string | null;
+          last_seq: number;
+          cwd: string | null;
+          raw_size: number | null;
+          raw_mtime_ms: number | null;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      sessionFile: row.session_file,
+      lastSeq: row.last_seq,
+      cwd: row.cwd,
+      rawSize: row.raw_size,
+      rawMtimeMs: row.raw_mtime_ms,
+    };
+  }
+
   hasRecord(sessionId: string, recordId: string): boolean {
     return Boolean(
       this.db
@@ -461,6 +579,7 @@ export class RecallStore {
   }
 
   insertRecord(input: InsertRecordInput): boolean {
+    if (!this.content) throw new Error("content storage is not enabled for this store");
     if (this.hasRecord(input.sessionId, input.recordId)) return false;
     if (!input.data && !input.filePath) {
       throw new Error("insertRecord requires data or filePath");
@@ -639,6 +758,7 @@ export class RecallStore {
   }
 
   rebuildFromSegments(sessionId: string): number {
+    if (!this.content) return 0;
     const scanned = this.content.scanSegments();
     if (scanned.length === 0) return 0;
     let added = 0;
@@ -711,6 +831,7 @@ export class RecallStore {
   }
 
   indexPending(sessionId: string, limit = 32): { indexed: number; remaining: number } {
+    if (!this.content) return { indexed: 0, remaining: 0 };
     const rows = this.db
       .prepare(`
         SELECT c.rowid AS chunk_id, c.record_id, c.chunk_index, c.segment_id, c.offset,
@@ -752,6 +873,125 @@ export class RecallStore {
       `)
       .get(sessionId) as { count: number };
     return { indexed, remaining: Number(remainingRow?.count ?? 0) };
+  }
+
+  countEvents(options: { query: string; sessionId?: string; role?: string }): number {
+    const query = options.query.trim();
+    if (!query) return 0;
+    const terms = query.split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return 0;
+    const filters: string[] = [];
+    const params: Array<string | number> = [];
+    if (options.sessionId) {
+      filters.push("e.session_id = ?");
+      params.push(options.sessionId);
+    }
+    if (options.role) {
+      filters.push("e.role = ?");
+      params.push(options.role);
+    }
+    if (terms.some((term) => term.length < 3)) {
+      const where = ["1 = 1", ...filters];
+      const likeParams = [...params];
+      for (const term of terms) {
+        where.push("e.text LIKE ? ESCAPE '\\'");
+        likeParams.push(`%${escapeLike(term)}%`);
+      }
+      const row = this.db
+        .prepare(`SELECT COUNT(*) AS count FROM events e WHERE ${where.join(" AND ")}`)
+        .get(...likeParams) as { count: number } | undefined;
+      return Number(row?.count ?? 0);
+    }
+    const quote = (term: string) => `"${term.replace(/"/g, '""')}"`;
+    const where = filters.length > 0 ? `AND ${filters.join(" AND ")}` : "";
+    const row = this.db
+      .prepare(`
+        SELECT COUNT(*) AS count
+        FROM events_fts
+        JOIN events e ON e.rowid = events_fts.rowid
+        WHERE events_fts MATCH ? ${where}
+      `)
+      .get(terms.map(quote).join(" AND "), ...params) as { count: number } | undefined;
+    return Number(row?.count ?? 0);
+  }
+
+  countRecords(options: {
+    query: string;
+    sessionId?: string;
+    role?: string;
+    kind?: string;
+    tool?: string;
+  }): number {
+    if (!this.content) return 0;
+    if (options.role && options.role !== "toolResult") return 0;
+    const query = options.query.trim();
+    if (!query) return 0;
+    const terms = query.split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return 0;
+    const filters: string[] = [];
+    const params: Array<string | number> = [];
+    if (options.sessionId) {
+      filters.push("r.session_id = ?");
+      params.push(options.sessionId);
+    }
+    if (options.kind) {
+      filters.push("r.kind = ?");
+      params.push(options.kind);
+    }
+    if (options.tool) {
+      filters.push("r.tool_name = ?");
+      params.push(options.tool);
+    }
+    const matchedRecordIds = new Set<string>();
+    const shortTerm = terms.some((term) => term.length < 3);
+    if (!shortTerm) {
+      const quote = (term: string) => `"${term.replace(/"/g, '""')}"`;
+      const where = filters.length > 0 ? `AND ${filters.join(" AND ")}` : "";
+      const rows = this.db
+        .prepare(`
+          SELECT DISTINCT c.record_id
+          FROM chunks_fts
+          JOIN chunks c ON c.rowid = chunks_fts.rowid
+          JOIN records r ON r.record_id = c.record_id
+          WHERE chunks_fts MATCH ? AND c.indexed = 1 AND r.searchable = 1 ${where}
+        `)
+        .all(terms.map(quote).join(" AND "), ...params) as unknown as Array<{ record_id: string }>;
+      for (const row of rows) matchedRecordIds.add(row.record_id);
+    }
+
+    const scanFilters = [...filters, "r.searchable = 1"];
+    if (!shortTerm) scanFilters.push("c.indexed = 0");
+    const scanWhere = `WHERE ${scanFilters.join(" AND ")}`;
+    const chunkRows = this.db
+      .prepare(`
+        SELECT c.record_id, c.segment_id, c.offset, c.stored_size, c.raw_size, c.codec
+        FROM chunks c
+        JOIN records r ON r.record_id = c.record_id
+        ${scanWhere}
+      `)
+      .all(...params) as unknown as Array<{
+        record_id: string;
+        segment_id: string;
+        offset: number;
+        stored_size: number;
+        raw_size: number;
+        codec: "zstd" | "raw";
+      }>;
+    for (const row of chunkRows) {
+      if (matchedRecordIds.has(row.record_id)) continue;
+      const raw = this.content.readChunk({
+        segmentId: row.segment_id,
+        offset: row.offset,
+        storedSize: row.stored_size,
+        rawSize: row.raw_size,
+        codec: row.codec,
+      });
+      const text = raw.toString("utf8").toLowerCase();
+      if (terms.every((term) => text.includes(term.toLowerCase()))) {
+        matchedRecordIds.add(row.record_id);
+      }
+    }
+    return matchedRecordIds.size;
   }
 
   search(options: SearchOptions): SearchHit[] {
@@ -815,6 +1055,7 @@ export class RecallStore {
   }
 
   searchRecords(options: RecordSearchOptions): RecordHit[] {
+    if (!this.content) return [];
     const query = options.query.trim();
     if (!query) return [];
     if (options.role && options.role !== "toolResult") return [];
@@ -936,6 +1177,7 @@ export class RecallStore {
   }
 
   readRecord(options: ReadRecordOptions): ReadRecordResult {
+    if (!this.content) throw new Error("content storage is not enabled for this store");
     const maxChars = clamp(options.maxChars, 8000, 20, 100000);
     let recordId: string | undefined;
     let chunkIndex = 0;

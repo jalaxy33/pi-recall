@@ -15,6 +15,8 @@ Current coverage (unit):
 - zstd/raw codec roundtrip, streaming file chunker with CRLF/CJK, and Node >= 22.19 runtime check;
 - streaming 107MB spill capture with bounded memory and full-text search/read;
 - event index: Chinese/English/role search, neighbor reads, truncation;
+- count action: FTS/short query, role/kind/tool filters, distinct multi-chunk record counting,
+  cross-session raw/lazy counts;
 - content capture:
   - spill file streamed losslessly and temp file deletion does not lose content;
   - small plain results create no records; duplicate structuredContent skipped; distinct structured kept;
@@ -33,6 +35,8 @@ Current coverage (unit):
   compaction;
 - `/recall-offload`: dry-run/apply/context_edit descriptors/completions;
 - fork copies content segments and rebuilds searchable/readable records;
+- raw JSONL discovery/search/neighbor read, cross-session raw scope without cache writes, and lazy
+  mixed indexed/raw scope with background per-session event indexing and read-only record get;
 - content chunk eval (`bun run eval:content`): 24/24 hit@1/hit@5 + short query fallback;
 - config precedence, zero disable, malformed fallback.
 
@@ -49,6 +53,8 @@ Measured on local Node v26.15.1 / Bun 1.5.0:
 - zstd-3 on ~1.9MB real artifact corpus: ~6ms, ratio ~0.236, decompress ~2ms;
 - zstd-3 on 10MB synthetic log: ~26ms, ratio ~0.180;
 - 107MB spill streaming benchmark: insert ~2.7s, RSS delta ~31MB, pending scan 86ms, background FTS index ~2.9s, FTS query 1ms, segment 2.4MB (repetitive), index DB 132.5MB (~1.7k chunks);
+- raw historical search across 59 local JSONLs (165MB): ~0.17s, RSS ~112MB (streaming parser); lazy indexes events only and never creates content segments;
+- raw cross-session count over 59 JSONLs: ~0.25s; explicit `<skill name="first-principles"` with `role=user` yielded 100 matches at measurement time;
 - 10MB synthetic text chunked at 64KB (161 chunks):
   - contentless trigram FTS build ~482ms;
   - packs ~1.8MB compressed;

@@ -21,6 +21,12 @@
       "minimum": 0,
       "default": 4,
       "description": "Default number of recent eligible large tool results kept by /recall-offload."
+    },
+    "crossSessionScan": {
+      "type": "string",
+      "enum": ["raw", "lazy"],
+      "default": "lazy",
+      "description": "How recall scope=all handles sessions without a fresh recall index: raw scans JSONL only; lazy scans JSONL and builds per-session derived event indexes in the background. No global index is created."
     }
   }
 }

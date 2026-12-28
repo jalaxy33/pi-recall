@@ -222,6 +222,7 @@ function buildDescriptor(
   return (
     `<recall-record id="${primary.recordId}" kind="${primary.kind}" source="${source}" ` +
     `tool="${options.toolName}" chars="${primary.chars}" lines="${primary.lines}">\n` +
+    `get: recall action="get" record_id="${primary.recordId}"\n` +
     (inputSummary ? `input: ${inputSummary}\n` : "") +
     `</recall-record>`
   );

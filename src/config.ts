@@ -2,14 +2,18 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+export type CrossSessionScan = "raw" | "lazy";
+
 export interface RecallConfig {
   offloadThresholdChars: number;
   offloadKeepRecent: number;
+  crossSessionScan: CrossSessionScan;
 }
 
 export const DEFAULT_RECALL_CONFIG: RecallConfig = {
   offloadThresholdChars: 4000,
   offloadKeepRecent: 4,
+  crossSessionScan: "lazy",
 };
 
 export function recallConfigPath(): string {
@@ -38,6 +42,8 @@ export function loadRecallConfig(): RecallConfig {
       if (threshold !== undefined) config.offloadThresholdChars = threshold;
       const keepRecent = normalizeKeepRecent((parsed as Record<string, unknown>).offloadKeepRecent);
       if (keepRecent !== undefined) config.offloadKeepRecent = keepRecent;
+      const scan = (parsed as Record<string, unknown>).crossSessionScan;
+      if (scan === "raw" || scan === "lazy") config.crossSessionScan = scan;
     }
   } catch {
     // Missing or malformed config falls back to defaults; env still applies below.
@@ -48,5 +54,7 @@ export function loadRecallConfig(): RecallConfig {
     const threshold = normalizeThreshold(parsed);
     if (threshold !== undefined) config.offloadThresholdChars = threshold;
   }
+  const envScan = process.env.PI_RECALL_CROSS_SESSION_SCAN;
+  if (envScan === "raw" || envScan === "lazy") config.crossSessionScan = envScan;
   return config;
 }

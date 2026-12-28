@@ -49,7 +49,7 @@ as `raw`.
 
 ## SQLite tables
 
-- `sessions(session_id, session_file, last_seq, updated_at)`
+- `sessions(session_id, session_file, last_seq, updated_at, cwd, raw_size, raw_mtime_ms)`
 - `events` + `events_fts` (trigram FTS over entry text)
 - `records(record_id, session_id, entry_id, tool_call_id, tool_name, kind, mime, searchable, chars,
   lines, bytes, sha256, chunk_count, created_at, source_path)`
@@ -77,6 +77,13 @@ Delete `index.sqlite*` and restart/resume the session:
 - `rebuildFromSegments` scans segment headers and inserts missing `records`/`chunks` metadata;
 - pending chunk FTS is rebuilt by the background indexing queue;
 - content bytes are never in SQLite, so deleting the index loses no captured content.
+
+## Cross-session lazy event indexes
+
+`scope="all"` with `crossSessionScan="lazy"` may create a derived `index.sqlite` for a historical
+session that only had raw JSONL. It rebuilds `events`/`events_fts` and session metadata (`cwd`,
+`raw_size`, `raw_mtime_ms`) and never creates `content/segments`. Opening another session's index
+for cross-session reads uses SQLite `readOnly` mode.
 
 ## Deletion
 

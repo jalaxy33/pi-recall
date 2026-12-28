@@ -317,21 +317,28 @@ export class ContentStore {
   private writer: { fd: number; segmentId: string; path: string; offset: number } | undefined;
   private readonly readers = new Map<string, number>();
 
-  constructor(sessionDir: string) {
+  readonly readOnly: boolean;
+
+  constructor(sessionDir: string, options: { readOnly?: boolean } = {}) {
     assertNodeRuntime();
-    mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(sessionDir, 0o700);
-    } catch {
-      // mode is best-effort on platforms with restricted semantics (e.g. Windows)
+    this.readOnly = Boolean(options.readOnly);
+    if (!this.readOnly) {
+      mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(sessionDir, 0o700);
+      } catch {
+        // mode is best-effort on platforms with restricted semantics (e.g. Windows)
+      }
     }
     this.segmentsDir = join(sessionDir, "content", "segments");
-    mkdirSync(this.segmentsDir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(join(sessionDir, "content"), 0o700);
-      chmodSync(this.segmentsDir, 0o700);
-    } catch {
-      // best-effort
+    if (!this.readOnly) {
+      mkdirSync(this.segmentsDir, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(join(sessionDir, "content"), 0o700);
+        chmodSync(this.segmentsDir, 0o700);
+      } catch {
+        // best-effort
+      }
     }
   }
 
@@ -387,6 +394,7 @@ export class ContentStore {
   }
 
   appendChunk(header: Omit<SegmentHeader, "version" | "storedSize" | "ref">, data: Buffer): ChunkLocation {
+    if (this.readOnly) throw new Error("ContentStore is read-only");
     const fullHeader: SegmentHeader = { ...header, version: 1, storedSize: data.length };
     const location = this.writeHeaderPacket(fullHeader, data);
     return {
@@ -399,6 +407,7 @@ export class ContentStore {
   }
 
   appendChunkReference(header: Omit<SegmentHeader, "version" | "storedSize" | "ref">, ref: ChunkLocation): ChunkLocation {
+    if (this.readOnly) throw new Error("ContentStore is read-only");
     const fullHeader: SegmentHeader = { ...header, version: 1, storedSize: 0, ref };
     this.writeHeaderPacket(fullHeader);
     return { ...ref };
