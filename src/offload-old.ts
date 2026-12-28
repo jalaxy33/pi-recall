@@ -49,7 +49,7 @@ export function selectOldToolResults(
     const rawText = contentText(message.content);
     if (rawText.length <= threshold) continue;
     const visibleText = contentText(visible.content);
-    if (visibleText.startsWith("<artifact ") || visibleText !== rawText) continue;
+    if (visibleText.startsWith("<recall-record ") || visibleText !== rawText) continue;
     const toolName = typeof message.toolName === "string" ? message.toolName : "tool";
     const toolCallId =
       typeof message.toolCallId === "string" && message.toolCallId ? message.toolCallId : source.id;

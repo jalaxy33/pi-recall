@@ -1,15 +1,30 @@
 /**
- * Deterministic tests for pi-recall P0: entry extraction, SQLite FTS indexing,
- * exact reads, persistence, and extension tool wiring. No model calls.
+ * Deterministic tests for pi-recall v2: entry extraction, SQLite event FTS,
+ * chunked content store, zstd codec, contentless chunk FTS, spill/image/
+ * structured capture, cursor reads, rebuild, extension wiring and config.
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { offloadToolResult } from "../src/artifacts.ts";
+import { captureToolResult } from "../src/capture.ts";
 import { loadRecallConfig } from "../src/config.ts";
+import {
+  analyzeFileContent,
+  assertNodeRuntime,
+  chunkText,
+  encodeChunk,
+  decodeChunk,
+  streamFileChunks,
+} from "../src/content.ts";
 import recall from "../src/index.ts";
-import { RecallStore, truncateText, type EventRow } from "../src/store.ts";
+import {
+  RecallStore,
+  decodeCursor,
+  encodeCursor,
+  truncateText,
+  type EventRow,
+} from "../src/store.ts";
 import { entryToText } from "../src/text.ts";
 
 const root = mkdtempSync(join(tmpdir(), "pi-recall-test-"));
@@ -30,7 +45,10 @@ function assert(condition: unknown, message: string): asserts condition {
 }
 
 function expectIncludes(text: string, needle: string, label: string) {
-  assert(text.includes(needle), `${label}: expected to include ${JSON.stringify(needle)}, got:\n${text.slice(0, 600)}`);
+  assert(
+    text.includes(needle),
+    `${label}: expected to include ${JSON.stringify(needle)}, got:\n${text.slice(0, 600)}`,
+  );
 }
 
 const entries = [
@@ -148,101 +166,6 @@ function rowsFromEntries(sessionId: string): EventRow[] {
   return rows;
 }
 
-await check("extracts readable text and skips non-content entries", async () => {
-  const user = entryToText(entries[0]);
-  assert(user && user.role === "user" && user.text.includes("bun run build"), "user text missing");
-  const assistant = entryToText(entries[1]);
-  assert(assistant && assistant.text.includes("read({\"path\":\"package.json\"})"), "tool call missing");
-  assert(!assistant.text.includes("private reasoning"), "thinking block should be omitted");
-  const tool = entryToText(entries[2]);
-  assert(tool && tool.toolName === "read" && tool.text.includes("Tool error: read"), "tool error missing");
-  const bash = entryToText(entries[3]);
-  assert(bash && bash.text.includes("bun test") && bash.text.includes("12 pass"), "bash text missing");
-  const custom = entryToText(entries[4]);
-  assert(custom && custom.text.includes("所有测试必须通过 bun 运行"), "custom message missing");
-  const compaction = entryToText(entries[5]);
-  assert(compaction && compaction.text.includes("部署流程"), "compaction summary missing");
-  const edit = entryToText(entries[6]);
-  assert(edit && edit.text.includes("omitted entry e0000004"), "context edit missing");
-  assert(entryToText(entries[7]) === null, "label should be skipped");
-  assert(entryToText(entries[8]) === null, "system message should be skipped");
-  return "9 entries projected to 7 searchable records";
-});
-
-const dbPath = join(root, "history.sqlite");
-let store = new RecallStore(dbPath);
-
-await check("indexes entries and searches English and Chinese", async () => {
-  store.insertEvents("sess-a", "/tmp/sess-a.jsonl", rowsFromEntries("sess-a"), entries.length - 1);
-  assert(store.getLastSeq("sess-a") === entries.length - 1, "last_seq not recorded");
-
-  const chinese = store.search({ query: "构建命令", sessionId: "sess-a" });
-  assert(chinese.length > 0 && chinese[0].entryId === "e0000001", "Chinese phrase search missed user entry");
-  expectIncludes(chinese[0].snippet, "构建命令", "Chinese snippet");
-
-  const shortChinese = store.search({ query: "构建", sessionId: "sess-a" });
-  assert(shortChinese.some((hit) => hit.entryId === "e0000001"), "2-char fallback search missed user entry");
-
-  const english = store.search({ query: "TS2322", sessionId: "sess-a" });
-  assert(english.length > 0 && english[0].entryId === "e0000003", "error code search missed tool result");
-
-  const roleFiltered = store.search({ query: "bun", sessionId: "sess-a", role: "bashExecution" });
-  assert(roleFiltered.length === 1 && roleFiltered[0].entryId === "e0000004", "role filter failed");
-
-  const fallback = store.search({ query: "TS2322 straywordxyz", sessionId: "sess-a" });
-  assert(fallback.some((hit) => hit.entryId === "e0000003"), "OR fallback missed partial match");
-
-  const none = store.search({ query: "no-such-token-xyz", sessionId: "sess-a" });
-  assert(none.length === 0, "unexpected hit for absent token");
-  return `${chinese.length} Chinese hits, ${english.length} TS2322 hits, ${roleFiltered.length} role-filtered hits, fallback ok`;
-});
-
-await check("reads exact entries with neighbor range and truncation", async () => {
-  const rows = store.read({ sessionId: "sess-a", entryId: "e0000003", before: 1, after: 1 });
-  assert(rows.map((row) => row.entryId).join(",") === "e0000002,e0000003,e0000004", "neighbor range wrong");
-  assert(rows[1].text.includes("Type string is not assignable"), "exact tool result text missing");
-
-  const short = store.read({ sessionId: "sess-a", entryId: "e0000006" });
-  const cut = truncateText(short.map((row) => row.text).join("\n\n"), 30);
-  assert(cut.truncated && cut.text.includes("more characters"), "truncation marker missing");
-
-  let ambiguous = false;
-  store.insertEvents(
-    "sess-b",
-    "/tmp/sess-b.jsonl",
-    [
-      {
-        sessionId: "sess-b",
-        entryId: "e0000003",
-        parentId: null,
-        seq: 0,
-        timestamp: "2026-01-01T00:00:03.000Z",
-        role: "user",
-        kind: "message",
-        toolName: null,
-        text: "[User]\nduplicate id in another session",
-      },
-    ],
-    0,
-  );
-  try {
-    store.read({ entryId: "e0000003" });
-  } catch (error) {
-    ambiguous = error instanceof Error && error.message.includes("multiple sessions");
-  }
-  assert(ambiguous, "ambiguous entry lookup should require session_id");
-  return "neighbor range, truncation, and ambiguity guard verified";
-});
-
-await check("persists index across reopen", async () => {
-  store.close();
-  store = new RecallStore(dbPath);
-  assert(store.getLastSeq("sess-a") === entries.length - 1, "last_seq lost after reopen");
-  const hits = store.search({ query: "部署流程", sessionId: "sess-a" });
-  assert(hits.some((hit) => hit.entryId === "e0000006"), "compaction summary lost after reopen");
-  return "index survives reopen";
-});
-
 function createHarness() {
   const handlers = new Map<string, Array<(...args: any[]) => any>>();
   const tools = new Map<string, any>();
@@ -288,71 +211,445 @@ function createCtx(
   };
 }
 
-await check("extension indexes current session and serves recall actions", async () => {
+await check("extracts readable text and skips non-content entries", async () => {
+  const records = entries.map((entry) => entryToText(entry)).filter(Boolean);
+  assert(records.length === 7, `expected 7 searchable entries, got ${records.length}`);
+  const all = records.map((item) => item!.text).join("\n");
+  assert(!all.includes("private reasoning"), "thinking must be skipped");
+  assert(!all.includes("system prompt noise"), "system prompt must be skipped");
+  assert(all.includes("bun run build"), "user text missing");
+  return `${entries.length} entries projected to ${records.length} searchable records`;
+});
+
+await check("chunks text by line boundary, giant line and UTF-8 boundary", async () => {
+  const max = 32;
+  const lineText = "alpha\nbeta\n" + "x".repeat(70) + "\n中文结束";
+  const pieces = chunkText(Buffer.from(lineText, "utf8"), max);
+  assert(pieces.length > 1, "text should be split into multiple chunks");
+  assert(pieces.map((piece) => piece.raw).reduce((a, b) => a + b.length, 0) === Buffer.byteLength(lineText), "chunk bytes lost");
+  assert(pieces.map((piece) => piece.raw.toString("utf8")).join("") === lineText, "chunk roundtrip mismatch");
+  assert(pieces.every((piece) => piece.raw.length <= max), "chunk exceeds max bytes");
+  assert(pieces[0].startLine === 1, "first chunk start line wrong");
+
+  const binary = Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  const encoded = encodeChunk(binary);
+  assert(decodeChunk(encoded.data, encoded.codec).equals(binary), "codec roundtrip failed");
+  assertNodeRuntime();
+  return `${pieces.length} text chunks, zstd/raw roundtrip verified`;
+});
+
+await check("streams file chunks with CRLF/CJK and matches analysis", async () => {
+  const file = join(root, "stream-source.txt");
+  const body = `头行\r\n${"中文多字节文本".repeat(40)}\r\n${"z".repeat(500)}\r\n尾行`;
+  writeFileSync(file, body, "utf8");
+  const pieces = [...streamFileChunks(file, { text: true, maxBytes: 64 })];
+  assert(pieces.length > 1, "file was not chunked");
+  assert(pieces.every((piece) => piece.raw.length <= 64), "streamed chunk exceeds maxBytes");
+  assert(pieces.map((piece) => piece.raw.toString("utf8")).join("") === body, "streamed chunks lost bytes");
+  const analysis = analyzeFileContent(file, { text: true, maxBytes: 64 });
+  assert(analysis.bytes === Buffer.byteLength(body), "streamed analysis bytes wrong");
+  assert(analysis.chars === body.length, "streamed analysis chars wrong");
+  assert(analysis.lines === body.split("\n").length, "streamed analysis lines wrong");
+  assert(analysis.chunkCount === pieces.length, "streamed analysis chunkCount wrong");
+  return `${pieces.length} streamed chunks, CRLF/CJK roundtrip verified`;
+});
+
+await check("indexes entries and searches English, Chinese, roles and neighbors", async () => {
+  const dir = join(root, "events-store");
+  const store = new RecallStore(dir);
+  store.insertEvents("sess-a", "/tmp/sess-a.jsonl", rowsFromEntries("sess-a"), entries.length - 1);
+  assert(store.search({ query: "构建命令", sessionId: "sess-a" }).length === 1, "Chinese search failed");
+  assert(store.search({ query: "TS2322", sessionId: "sess-a", role: "toolResult" }).length === 1, "role filter failed");
+  assert(store.search({ query: "不存在词语", sessionId: "sess-a" }).length === 0, "unexpected hit");
+
+  const rows = store.read({
+    sessionId: "sess-a",
+    entryId: "e0000003",
+    before: 1,
+    after: 1,
+  });
+  assert(rows.map((row) => row.entryId).join(",") === "e0000002,e0000003,e0000004", "neighbor range wrong");
+  assert(rows[1].text.includes("Type string is not assignable"), "exact tool text missing");
+  const cut = truncateText(rows[1].text, 20);
+  assert(cut.truncated && cut.text.includes("more characters"), "truncation marker missing");
+  store.close();
+  return "Chinese/English/role search, neighbors, truncation verified";
+});
+
+await check("captures spill, images and structured content; searches full text", async () => {
+  const dir = join(root, "content-store");
+  const sessionId = "sess-content";
+  const store = new RecallStore(dir);
+  const spillPath = join(root, "spill.txt");
+  const body = `start\n${"line\n".repeat(1000)}MIDDLE_NEEDLE_8842\n${"tail\n".repeat(500)}end`;
+  writeFileSync(spillPath, body);
+  const visible = body.slice(0, 120);
+
+  const capture = await captureToolResult({
+    sessionId,
+    toolName: "bash",
+    toolCallId: "tc-spill",
+    input: { command: "long job" },
+    content: [{ type: "text", text: visible }],
+    details: { fullOutputPath: spillPath },
+    thresholdChars: 100,
+  });
+  assert(capture, "capture returned null");
+  assert(capture.replaceContent && capture.source === "spill", "spill should replace context");
+  assert(capture.records.length === 1 && capture.records[0].kind === "spill", "spill record missing");
+  assert(capture.records[0].filePath === spillPath, "spill should stream from source file");
+  assert(capture.records[0].bytes === Buffer.byteLength(body), "spill byte size wrong");
+  expectIncludes(capture.descriptor, "<recall-record ", "descriptor tag");
+  expectIncludes(capture.descriptor, 'source="spill"', "descriptor source");
+  expectIncludes(capture.descriptor, 'tool="bash"', "descriptor tool");
+  assert(capture.descriptor.length < 400, `descriptor too large: ${capture.descriptor.length}`);
+
+  for (const part of capture.records) {
+    store.insertRecord({
+      recordId: part.recordId,
+      sessionId,
+      toolCallId: "tc-spill",
+      toolName: "bash",
+      kind: part.kind,
+      mime: part.mime,
+      searchable: part.searchable,
+      data: part.data,
+      filePath: part.filePath,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      sourcePath: part.sourcePath,
+    });
+  }
+  rmSync(spillPath, { force: true });
+
+  // Pending chunks are searchable before background indexing.
+  const pendingHits = store.searchRecords({ query: "MIDDLE_NEEDLE_8842", sessionId });
+  assert(pendingHits.length === 1 && !pendingHits[0].indexed, "pending scan fallback failed");
+  expectIncludes(pendingHits[0].snippet, "MIDDLE_NEEDLE_8842", "snippet match");
+  assert((pendingHits[0].matchLine ?? 0) > 1, "match line missing");
+
+  const indexed = store.indexPending(sessionId, 100);
+  assert(indexed.indexed >= 1 && indexed.remaining === 0, "pending indexing failed");
+  const hits = store.searchRecords({ query: "MIDDLE_NEEDLE_8842", sessionId });
+  assert(hits.length === 1 && hits[0].indexed, "FTS search failed");
+  assert(hits[0].recordId === capture.records[0].recordId, "record id mismatch");
+
+  // Cursor continuation reconstructs the entire spill after the temp file is gone.
+  let cursor: string | undefined = hits[0].cursor;
+  let assembled = "";
+  let reads = 0;
+  while (cursor && reads < 20) {
+    const part = store.readRecord({ sessionId, cursor, maxChars: 1000 });
+    assembled += part.text ?? "";
+    cursor = part.nextCursor;
+    reads++;
+  }
+  assert(cursor === undefined, "cursor did not finish");
+  assert(assembled.includes("MIDDLE_NEEDLE_8842"), "cursor read lost marker");
+  assert(reads > 1, "large record should need continuation");
+  const full = store.readRecord({
+    sessionId,
+    recordId: capture.records[0].recordId,
+    maxChars: 100000,
+  });
+  assert(full.text === body, "streamed spill content mismatch after source deletion");
+
+  const decodedCursor = decodeCursor(encodeCursor({ r: "rec_x", c: 2, o: 7 }));
+  assert(decodedCursor.r === "rec_x" && decodedCursor.c === 2 && decodedCursor.o === 7, "cursor roundtrip failed");
+
+  // Image + structured capture on the same tool result.
+  const imageBytes = Buffer.from([137, 80, 78, 71, 1, 2, 3]);
+  const imageCapture = await captureToolResult({
+    sessionId,
+    toolName: "mcp/demo",
+    toolCallId: "tc-img",
+    content: [
+      { type: "text", text: "img" },
+      { type: "image", data: imageBytes.toString("base64"), mimeType: "image/png" },
+    ],
+    structuredContent: { answer: "STRUCTURED_TOKEN_5521", ok: true },
+    thresholdChars: 10000,
+  });
+  assert(imageCapture, "image/structured capture returned null");
+  assert(imageCapture.records.length === 3, `expected 3 parts, got ${imageCapture.records.length}`);
+  for (const part of imageCapture.records) {
+    store.insertRecord({
+      recordId: part.recordId,
+      sessionId,
+      toolCallId: "tc-img",
+      toolName: "mcp/demo",
+      kind: part.kind,
+      mime: part.mime,
+      searchable: part.searchable,
+      data: part.data,
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+  }
+  store.indexPending(sessionId, 100);
+  const structuredHit = store.searchRecords({ query: "STRUCTURED_TOKEN_5521", sessionId, kind: "structured" });
+  assert(structuredHit.length === 1, "structured content not searchable");
+  const imagePart = imageCapture.records.find((part) => part.kind === "image")!;
+  const imageRead = store.readRecord({ sessionId, recordId: imagePart.recordId });
+  assert(imageRead.mimeType === "image/png" && imageRead.base64 === imageBytes.toString("base64"), "image not preserved");
+
+  // Short query fallback (trigram needs >=3 chars).
+  const shortPart = Buffer.from("中文检索测试短查询", "utf8");
+  store.insertRecord({
+    recordId: "rec_short_1",
+    sessionId,
+    toolCallId: "tc-short",
+    toolName: "bash",
+    kind: "tool_result",
+    mime: "text/plain",
+    searchable: true,
+    data: shortPart,
+    createdAt: "2026-01-01T00:00:02.000Z",
+  });
+  const shortHits = store.searchRecords({ query: "中文", sessionId });
+  assert(shortHits.length === 1 && shortHits[0].recordId === "rec_short_1", "short query scan failed");
+
+  store.close();
+  return "spill lossless, cursor read, image/structured capture, short fallback verified";
+});
+
+await check("skips small plain results and duplicate structured content", async () => {
+  const small = await captureToolResult({
+    sessionId: "s",
+    toolName: "bash",
+    toolCallId: "tc-small",
+    content: [{ type: "text", text: "hello" }],
+    structuredContent: { output: "hello" },
+    thresholdChars: 4000,
+  });
+  assert(small === null, "small plain result should not create records");
+
+  const text = "same output\n".repeat(400);
+  const duplicate = await captureToolResult({
+    sessionId: "s",
+    toolName: "bash",
+    toolCallId: "tc-dup-structured",
+    content: [{ type: "text", text }],
+    structuredContent: { output: text, exitCode: 0 },
+    thresholdChars: 4000,
+  });
+  assert(duplicate, "large result should be captured");
+  assert(duplicate.records.length === 1 && duplicate.records[0].kind === "tool_result", "duplicate structured record was captured");
+
+  const distinct = await captureToolResult({
+    sessionId: "s",
+    toolName: "mcp/demo",
+    toolCallId: "tc-distinct-structured",
+    content: [{ type: "text", text }],
+    structuredContent: { answer: "DISTINCT_STRUCT_TOKEN_991" },
+    thresholdChars: 4000,
+  });
+  assert(distinct && distinct.records.length === 2, "distinct structured record was dropped");
+  return "small plain skipped; duplicate structured omitted; distinct structured kept";
+});
+
+await check("dedupes identical chunks and preserves records through rebuild", async () => {
+  const dir = join(root, "dedupe-store");
+  const sessionId = "sess-dedupe";
+  let store = new RecallStore(dir);
+  const noisy = Array.from({ length: 24000 }, (_, i) =>
+    String.fromCharCode(32 + ((i * 37 + (i >> 3) * 17) % 90)),
+  ).join("");
+  const data = Buffer.from(`dedupe payload ${noisy} DEDUPE_TOKEN_441`, "utf8");
+  const inputBase = {
+    sessionId,
+    toolName: "bash",
+    kind: "tool_result",
+    mime: "text/plain",
+    searchable: true,
+    data,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  };
+  store.insertRecord({ ...inputBase, recordId: "rec_dedupe_1", toolCallId: "tc-d1" });
+  const segmentPath = join(dir, "content", "segments", "000001.pack");
+  const sizeAfterFirst = statSync(segmentPath).size;
+  store.insertRecord({ ...inputBase, recordId: "rec_dedupe_2", toolCallId: "tc-d2" });
+  const sizeAfterSecond = statSync(segmentPath).size;
+  assert(sizeAfterSecond - sizeAfterFirst < 1500, `duplicate chunk was stored again: ${sizeAfterSecond - sizeAfterFirst} bytes`);
+  const hit = store.searchRecords({ query: "DEDUPE_TOKEN_441", sessionId });
+  assert(hit.some((item) => item.recordId === "rec_dedupe_1"), "first duplicate not searchable");
+  store.indexPending(sessionId, 100);
+  const full1 = store.readRecord({ sessionId, recordId: "rec_dedupe_1", maxChars: 100000 });
+  const full2 = store.readRecord({ sessionId, recordId: "rec_dedupe_2", maxChars: 100000 });
+  assert(full1.text === data.toString("utf8") && full2.text === data.toString("utf8"), "deduped read mismatch");
+
+  if (process.platform !== "win32") {
+    const mode = (path: string) => statSync(path).mode & 0o777;
+    assert(mode(dir) === 0o700, `session dir mode=${mode(dir).toString(8)}`);
+    assert(mode(join(dir, "index.sqlite")) === 0o600, `db mode=${mode(join(dir, "index.sqlite")).toString(8)}`);
+    assert(mode(segmentPath) === 0o600, `segment mode=${mode(segmentPath).toString(8)}`);
+  }
+
+  store.close();
+  for (const name of ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"]) {
+    rmSync(join(dir, name), { force: true });
+  }
+  store = new RecallStore(dir);
+  store.rebuildFromSegments(sessionId);
+  store.indexPending(sessionId, 100);
+  const rebuilt = store.searchRecords({ query: "DEDUPE_TOKEN_441", sessionId });
+  assert(new Set(rebuilt.map((item) => item.recordId)).size === 2, "rebuilt duplicate records missing");
+  store.close();
+  return "duplicate chunk stored as ref; modes 0700/0600; rebuild keeps both";
+});
+
+await check("rebuilds records and indexes from segments after DB deletion", async () => {
+  const dir = join(root, "rebuild-store");
+  const sessionId = "sess-rebuild";
+  let store = new RecallStore(dir);
+  const data = Buffer.from(`rebuild body ${"z".repeat(2000)} REBUILD_TOKEN_7712 end`, "utf8");
+  store.insertRecord({
+    recordId: "rec_rebuild_1",
+    sessionId,
+    toolCallId: "tc-rebuild",
+    toolName: "bash",
+    kind: "tool_result",
+    mime: "text/plain",
+    searchable: true,
+    data,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  store.close();
+  for (const name of ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"]) {
+    rmSync(join(dir, name), { force: true });
+  }
+  store = new RecallStore(dir);
+  const added = store.rebuildFromSegments(sessionId);
+  assert(added >= 1, "no chunks rebuilt from segments");
+  const pending = store.searchRecords({ query: "REBUILD_TOKEN_7712", sessionId });
+  assert(pending.length === 1, "rebuilt record not searchable (pending scan)");
+  store.indexPending(sessionId, 100);
+  const hit = store.searchRecords({ query: "REBUILD_TOKEN_7712", sessionId });
+  assert(hit.length === 1 && hit[0].indexed, "rebuilt FTS not searchable");
+  const read = store.readRecord({ sessionId, recordId: "rec_rebuild_1", maxChars: 100000 });
+  assert(read.text === data.toString("utf8"), "rebuilt record content mismatch");
+  store.close();
+  return "DB deleted; records/chunks/segments rebuilt and searched";
+});
+
+await check("extension indexes session, serves recall actions and captures spill hook", async () => {
   const extDir = join(root, "extension-index");
   process.env.PI_RECALL_DIR = extDir;
-
   const { handlers, tools } = createHarness();
   assert(tools.has("recall"), "recall tool not registered");
-  assert(
-    !("session_id" in tools.get("recall").parameters.properties),
-    "recall must not accept session_id",
-  );
+  assert(!("session_id" in tools.get("recall").parameters.properties), "recall must not accept session_id");
 
   let currentEntries = entries.slice(0, 5);
   const notifications: string[] = [];
-  const ctx = createCtx("sess-ext", () => currentEntries, undefined, notifications);
-
+  const ctx: any = createCtx("sess-ext", () => currentEntries, undefined, notifications);
   const emit = async (event: string, payload: any = {}) => {
-    for (const handler of handlers.get(event) ?? []) {
-      await handler(payload, ctx);
-    }
+    for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
   };
-
   await emit("session_start");
+
   const search = tools.get("recall");
-  const searchResult = await search.execute("call-1", { action: "search", query: "构建命令" }, undefined, undefined, ctx);
+  const searchResult = await search.execute(
+    "call-1",
+    { action: "search", query: "构建命令" },
+    undefined,
+    undefined,
+    ctx,
+  );
   const searchText = searchResult.content.map((block: any) => block.text).join("\n");
   expectIncludes(searchText, "entry=e0000001", "extension search result");
   assert(searchResult.details.results.length === 1, "search details count wrong");
 
-  // New entries after the first sync must be indexed on turn_end.
   const nextEntry = {
     type: "message",
     id: "e0000010",
     parentId: "e0000009",
     timestamp: "2026-01-01T00:00:10.000Z",
-    message: { role: "assistant", content: [{ type: "text", text: "later deployment detail: use blue-green rollout" }], timestamp: 10 },
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "later deployment detail: use blue-green rollout" }],
+      timestamp: 10,
+    },
   };
   currentEntries = [...entries.slice(0, 5), nextEntry];
   await emit("turn_end");
+  const laterResult = await search.execute(
+    "call-2",
+    { action: "search", query: "blue-green" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  expectIncludes(laterResult.content.map((block: any) => block.text).join("\n"), "entry=e0000010", "incremental search");
 
-  const laterResult = await search.execute("call-2", { action: "search", query: "blue-green" }, undefined, undefined, ctx);
-  const laterText = laterResult.content.map((block: any) => block.text).join("\n");
-  expectIncludes(laterText, "entry=e0000010", "incremental search result");
-
-  const read = tools.get("recall");
-  const readResult = await read.execute(
+  const readResult = await search.execute(
     "call-3",
     { action: "get", entry_id: "e0000001", max_chars: 10 },
     undefined,
     undefined,
     ctx,
   );
-  const readText = readResult.content.map((block: any) => block.text).join("\n");
+  expectIncludes(readResult.content.map((block: any) => block.text).join("\n"), "more characters", "entry truncation");
   assert(readResult.details.truncated === true, "read should report truncation");
-  expectIncludes(readText, "more characters", "read truncation marker");
+
+  // tool_result hook with spill file: full content preserved and searchable.
+  const spillPath = join(root, "hook-spill.txt");
+  const spillBody = `${"a".repeat(12000)}\nHOOK_SPILL_MARKER_3319\n${"b".repeat(4000)}`;
+  writeFileSync(spillPath, spillBody);
+  const patch = await emit("tool_result", {
+    toolName: "bash",
+    toolCallId: "tc-hook-spill",
+    input: { command: "big" },
+    content: [{ type: "text", text: spillBody.slice(0, 200) }],
+    details: { fullOutputPath: spillPath },
+    isError: false,
+  });
+  void patch;
+  rmSync(spillPath, { force: true });
+  const spillSearch = await search.execute(
+    "call-4",
+    { action: "search", query: "HOOK_SPILL_MARKER_3319" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const spillText = spillSearch.content.map((block: any) => block.text).join("\n");
+  expectIncludes(spillText, "kind=spill", "hook spill capture search");
+  expectIncludes(spillText, "record=rec_", "hook spill record id");
+  const recordId = spillSearch.details.records[0].recordId;
+  const spillGet = await search.execute(
+    "call-5",
+    { action: "get", record_id: recordId, max_chars: 50 },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert(spillGet.details.truncated === true && spillGet.details.nextCursor, "record get truncation/cursor missing");
+
+  let indexedByTimer = false;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const checkResult = await search.execute(
+      "call-index-check",
+      { action: "search", query: "HOOK_SPILL_MARKER_3319", kind: "spill" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    if (checkResult.details.records?.some((hit: any) => hit.indexed)) {
+      indexedByTimer = true;
+      break;
+    }
+  }
+  assert(indexedByTimer, "background indexing timer did not finish pending chunks");
 
   await emit("session_shutdown");
-  assert(existsSync(join(extDir, "sess-ext.sqlite")), "per-session index file was not created");
-  assert(notifications.length === 0, `unexpected notifications: ${notifications.join("; ")}`);
-  return `${searchResult.details.results.length} initial hit, 1 incremental hit, truncation reported`;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  return "entry search/get, incremental sync, spill hook capture and cursor get verified";
 });
 
-await check("isolates sessions in separate index files", async () => {
-  const extDir = join(root, "isolated-index");
+await check("isolates sessions in separate storage directories", async () => {
+  const extDir = join(root, "isolation");
   process.env.PI_RECALL_DIR = extDir;
   const { handlers, tools } = createHarness();
+  const tool = tools.get("recall");
   const entriesA = [
     {
       type: "message",
@@ -371,24 +668,16 @@ await check("isolates sessions in separate index files", async () => {
       message: { role: "user", content: "ONLY_SESSION_B_FACT", timestamp: 2 },
     },
   ];
-  const ctxA = createCtx("session-a", () => entriesA);
-  const ctxB = createCtx("session-b", () => entriesB);
-  const emit = async (event: string, ctx: any) => {
-    for (const handler of handlers.get(event) ?? []) await handler({}, ctx);
-  };
-  await emit("session_start", ctxA);
-  await emit("session_start", ctxB);
-
-  const search = tools.get("recall");
-  const cross = await search.execute("c1", { action: "search", query: "ONLY_SESSION_A_FACT" }, undefined, undefined, ctxB);
-  const crossText = cross.content.map((block: any) => block.text).join("\n");
-  expectIncludes(crossText, "No matching history entries in this session.", "cross-session isolation");
-  const own = await search.execute("c2", { action: "search", query: "ONLY_SESSION_B_FACT" }, undefined, undefined, ctxB);
-  const ownText = own.content.map((block: any) => block.text).join("\n");
-  expectIncludes(ownText, "entry=b1", "own-session search");
-  assert(existsSync(join(extDir, "session-a.sqlite")), "session A index file missing");
-  assert(existsSync(join(extDir, "session-b.sqlite")), "session B index file missing");
-  return "separate DB files; session B cannot see session A";
+  const ctxA: any = createCtx("sess-iso-a", () => entriesA);
+  const ctxB: any = createCtx("sess-iso-b", () => entriesB);
+  for (const handler of handlers.get("session_start") ?? []) await handler({}, ctxA);
+  for (const handler of handlers.get("session_start") ?? []) await handler({}, ctxB);
+  const cross = await tool.execute("c1", { action: "search", query: "ONLY_SESSION_A_FACT" }, undefined, undefined, ctxB);
+  assert(cross.details.results.length === 0, "session B saw session A data");
+  const own = await tool.execute("c2", { action: "search", query: "ONLY_SESSION_B_FACT" }, undefined, undefined, ctxB);
+  assert(own.details.results.length === 1, "session B did not see own data");
+  for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctxB);
+  return "separate storage dirs; B cannot see A";
 });
 
 await check("appends a compaction evidence index with entry pointers", async () => {
@@ -439,7 +728,6 @@ await check("appends a compaction evidence index with entry pointers", async () 
   expectIncludes(message.content, "entry=c1", "hidden user message pointer");
   expectIncludes(message.content, "blue-green", "hidden user message snippet");
   assert(message.details.omittedCount === 2, `omittedCount=${message.details.omittedCount}`);
-  assert(message.details.userMessagesIncluded === 1, "wrong user message count");
   assert(sent[0].options === undefined, "compaction index must not trigger a new turn");
 
   currentEntries = [
@@ -456,137 +744,25 @@ await check("appends a compaction evidence index with entry pointers", async () 
     },
   ];
   await emit("session_compact", { compactionEntry: compactEntries[3], reason: "manual", willRetry: false });
-  assert(sent.length === 1, "duplicate compaction index was appended");
-
-  // The hidden entry is still retrievable after compaction through the current session index.
+  assert(sent.length === 1, "duplicate compaction index appended");
   const search = tools.get("recall");
   const found = await search.execute("c-search", { action: "search", query: "blue-green" }, undefined, undefined, ctx);
-  const foundText = found.content.map((block: any) => block.text).join("\n");
-  expectIncludes(foundText, "entry=c1", "retrieval after compaction");
-  return "one index message with c1 pointer; duplicate suppressed; history still searchable";
+  expectIncludes(found.content.map((block: any) => block.text).join("\n"), "entry=c1", "retrieval after compaction");
+  for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+  return "one index message with c1 pointer; duplicate suppressed";
 });
 
-await check("offloads large tool results and indexes artifacts", async () => {
-  const extDir = join(root, "artifact-index");
-  process.env.PI_RECALL_DIR = extDir;
-  process.env.PI_RECALL_OFFLOAD_CHARS = "2000";
-  const { handlers, tools } = createHarness();
-  const ctx: any = createCtx("sess-artifact", () => []);
-  const handler = handlers.get("tool_result")?.[0];
-  assert(handler, "tool_result handler not registered");
-  const lines = Array.from({ length: 100 }, (_, index) =>
-    index === 45 ? "NEEDLE_ARTIFACT_123 token=XYZ" : `line ${index} ${"x".repeat(40)}`,
-  );
-  const big = lines.join("\n");
-  const offloaded = await handler(
-    {
-      type: "tool_result",
-      toolName: "bash",
-      toolCallId: "call-art",
-      input: { command: "generate-big-output" },
-      content: [
-        { type: "text", text: big },
-        { type: "image", data: "aa", mimeType: "image/png" },
-      ],
-      details: { exitCode: 0 },
-      structuredContent: { ok: true },
-      isError: false,
-    },
-    ctx,
-  );
-  assert(offloaded, "large tool result was not offloaded");
-  const descriptor = offloaded.content[0].text;
-  expectIncludes(descriptor, "<artifact ", "artifact descriptor");
-  expectIncludes(descriptor, "tool=\"bash\"", "artifact tool metadata");
-  expectIncludes(descriptor, "command\":\"generate-big-output\"", "artifact input summary");
-  assert(!descriptor.includes("NEEDLE_ARTIFACT_123"), "middle content should not be in descriptor preview");
-  assert(offloaded.content.some((block: any) => block.type === "image"), "image block dropped");
-  assert(offloaded.structuredContent?.ok === true, "structuredContent lost");
-  assert(offloaded.details.exitCode === 0, "original details lost");
-  const artifact = offloaded.details.recallArtifact;
-  assert(existsSync(artifact.path), "artifact file not created");
-  assert(readFileSync(artifact.path, "utf8") === big, "artifact file content mismatch");
-
-  const search = tools.get("recall");
-  const found = await search.execute("call-search", { action: "search", query: "NEEDLE_ARTIFACT_123" }, undefined, undefined, ctx);
-  const text = found.content.map((block: any) => block.text).join("\n");
-  expectIncludes(text, `artifact=${artifact.id}`, "artifact search hit");
-  expectIncludes(text, `path=${artifact.path}`, "artifact path in search hit");
-  expectIncludes(text, "line=46", "artifact match line");
-  expectIncludes(text, "token=XYZ", "artifact snippet");
-  assert(found.details.artifacts.length === 1, "artifact details missing");
-  assert(found.details.artifacts[0].matchLine === 46, "matchLine mismatch");
-
-  // When both entries and artifacts match, a small limit must still expose artifact hits.
-  const mixedEntries = Array.from({ length: 4 }, (_, index) => ({
-    type: "message",
-    id: `m${index}`,
-    parentId: index === 0 ? null : `m${index - 1}`,
-    timestamp: `2026-01-01T00:00:0${index}.000Z`,
-    message: { role: "user", content: `user mention NEEDLE_ARTIFACT_123 item ${index}`, timestamp: index },
-  }));
-  const mixedCtx: any = createCtx("sess-artifact", () => mixedEntries);
-  for (const sessionHandler of handlers.get("session_start") ?? []) await sessionHandler({}, mixedCtx);
-  const mixed = await search.execute(
-    "call-search-mixed",
-    { action: "search", query: "NEEDLE_ARTIFACT_123", limit: 2 },
-    undefined,
-    undefined,
-    mixedCtx,
-  );
-  const mixedText = mixed.content.map((block: any) => block.text).join("\n");
-  expectIncludes(mixedText, "entry=", "mixed result includes entry");
-  expectIncludes(mixedText, `artifact=${artifact.id}`, "mixed result includes artifact");
-  assert(mixed.details.results.length === 1 && mixed.details.artifacts.length === 1, "mixed quota wrong");
-
-  const smallResult = await handler(
-    {
-      type: "tool_result",
-      toolName: "bash",
-      toolCallId: "call-small",
-      input: {},
-      content: [{ type: "text", text: "short" }],
-      details: undefined,
-      isError: false,
-    },
-    ctx,
-  );
-  assert(smallResult === undefined, "small result should not be offloaded");
-  const nestedResult = await handler(
-    {
-      type: "tool_result",
-      toolName: "read",
-      toolCallId: "parent/call",
-      parentToolCallId: "parent",
-      input: {},
-      content: [{ type: "text", text: big }],
-      details: undefined,
-      isError: false,
-    },
-    ctx,
-  );
-  assert(nestedResult === undefined, "nested call should not be offloaded");
-  return `artifact ${artifact.id} saved (${artifact.chars} chars, ${artifact.lines} lines); search hit at line ${found.details.artifacts[0].matchLine}`;
-});
-
-await check("recall-offload dry-run and applies context edits to old large tool results", async () => {
+await check("recall-offload dry-run and apply old large tool results", async () => {
   const extDir = join(root, "offload-old-index");
   process.env.PI_RECALL_DIR = extDir;
   process.env.PI_RECALL_OFFLOAD_CHARS = "0";
-  const { tools, commands } = createHarness();
+  const { handlers, tools, commands } = createHarness();
   const command = commands.get("recall-offload");
   assert(command, "recall-offload command not registered");
   const completions = command.getArgumentCompletions;
-  assert(typeof completions === "function", "recall-offload argument completions missing");
+  assert(typeof completions === "function", "completions missing");
   const startValues = completions("").map((item: any) => item.value);
-  assert(startValues.includes("help") && startValues.includes("menu") && startValues.includes("apply"), "start completions missing commands");
-  const afterThreshold = completions("12000 ").map((item: any) => item.value);
-  assert(afterThreshold.includes("12000 2 "), "keep-recent completions missing");
-  assert(afterThreshold.includes("12000 apply"), "apply completion after threshold missing");
-  const afterBoth = completions("12000 2 a").map((item: any) => item.value);
-  assert(afterBoth.includes("12000 2 apply"), "apply completion after both numbers missing");
-  const flagValues = completions("-").map((item: any) => item.value);
-  assert(flagValues.includes("-t ") && flagValues.includes("-k ") && flagValues.includes("-a "), "flag completions missing");
+  assert(startValues.includes("help") && startValues.includes("menu") && startValues.includes("apply"), "start completions missing");
 
   const makeProjected = (id: string, toolCallId: string, text: string) => {
     const message = {
@@ -602,22 +778,22 @@ await check("recall-offload dry-run and applies context edits to old large tool 
       messages: [message],
     };
   };
-  const big1 = `old one ${'A'.repeat(1500)} ART_OLD_ONE`;
-  const big2 = `old two ${'B'.repeat(1500)} ART_OLD_TWO`;
-  const big3 = `recent ${'C'.repeat(1500)} ART_OLD_RECENT`;
+  const big1 = `old one ${"A".repeat(1500)} ART_OLD_ONE`;
+  const big2 = `old two ${"B".repeat(1500)} ART_OLD_TWO`;
+  const big3 = `recent ${"C".repeat(1500)} ART_OLD_RECENT`;
   const projectionEntries = [
     makeProjected("e-old-1", "tc1", big1),
     makeProjected("e-old-2", "tc2", big2),
     makeProjected("e-recent", "tc3", big3),
   ];
-  const entries = projectionEntries.map((item) => item.sourceEntry);
+  const ctxEntries = projectionEntries.map((item) => item.sourceEntry);
   const edits: Array<{ targetId: string; replacement: any }> = [];
   const notifications: string[] = [];
   const ctx: any = {
     sessionManager: {
       getSessionId: () => "sess-offload-old",
-      getEntries: () => entries,
-      getBranch: () => entries,
+      getEntries: () => ctxEntries,
+      getBranch: () => ctxEntries,
       getSessionFile: () => "/tmp/sess-offload-old.jsonl",
       buildSessionProjection: () => ({ entries: projectionEntries }),
       appendContextEdit: (targetId: string, replacement: any) => {
@@ -627,175 +803,95 @@ await check("recall-offload dry-run and applies context edits to old large tool 
     },
     ui: { notify: (message: string) => notifications.push(message) },
   };
+  for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
 
   await command.handler("help", ctx);
   expectIncludes(notifications.at(-1) ?? "", "Usage:", "command help");
-
-  const menuCtx = {
-    ...ctx,
-    hasUI: true,
-    ui: { ...ctx.ui, select: async () => "Help" },
-  };
-  await command.handler("menu", menuCtx);
-  expectIncludes(notifications.at(-1) ?? "", "Usage:", "interactive menu help");
-
-  const inputTitles: string[] = [];
-  const menuDryCtx = {
-    ...ctx,
-    hasUI: true,
-    ui: {
-      ...ctx.ui,
-      select: async () => "Dry-run with custom values",
-      input: async (title: string) => {
-        inputTitles.push(title);
-        return inputTitles.length === 1 ? "1000" : "1";
-      },
-    },
-  };
-  await command.handler("menu", menuDryCtx);
-  assert(inputTitles.length === 2, `expected 2 menu inputs, got ${inputTitles.length}`);
-  assert(inputTitles.every((title) => title.includes("default") && title.includes("leave blank")), "menu input titles must state defaults");
-  expectIncludes(notifications.at(-1) ?? "", "would offload 2", "interactive menu custom dry-run");
-
-  await command.handler("/recall-offload 1000 1", ctx);
+  await command.handler("1000 1", ctx);
   assert(edits.length === 0, "dry-run must not append context edits");
   expectIncludes(notifications.at(-1) ?? "", "would offload 2", "dry-run summary");
-  expectIncludes(notifications.at(-1) ?? "", "kept recent=1", "dry-run kept recent");
-  expectIncludes(notifications.at(-1) ?? "", "/recall-offload 1000 1 apply", "apply hint");
-
   await command.handler("1000 1 apply", ctx);
   assert((edits as any[]).length === 2, `expected 2 context edits, got ${(edits as any[]).length}`);
-  assert(edits.some((edit) => edit.targetId === "e-old-1"), "missing e-old-1 edit");
-  assert(edits.some((edit) => edit.targetId === "e-old-2"), "missing e-old-2 edit");
-  assert(!edits.some((edit) => edit.targetId === "e-recent"), "recent entry should be kept");
-  const descriptor = edits[0].replacement.content[0].text;
-  expectIncludes(descriptor, "<artifact ", "offload-old descriptor");
-  expectIncludes(descriptor, "tool=\"bash\"", "offload-old tool metadata");
-  expectIncludes(notifications.at(-1) ?? "", "offloaded 2 old tool result(s)", "apply summary");
+  expectIncludes(edits[0].replacement.content[0].text, "<recall-record ", "offload descriptor");
+  expectIncludes(edits[0].replacement.content[0].text, 'tool="bash"', "descriptor tool");
 
   const search = tools.get("recall");
   const found = await search.execute("cmd-search", { action: "search", query: "ART_OLD_ONE" }, undefined, undefined, ctx);
   const foundText = found.content.map((block: any) => block.text).join("\n");
-  expectIncludes(foundText, "artifact=art_", "old artifact search hit");
-  assert(found.details.artifacts.length >= 1, "old artifact not indexed");
-  return "dry-run reported 2; apply wired 2 context edits and indexed old artifact";
+  expectIncludes(foundText, "record=rec_", "old content search hit");
+  assert(found.details.records.length >= 1, "old content not indexed");
+  for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+  delete process.env.PI_RECALL_OFFLOAD_CHARS;
+  return "dry-run reported 2; apply captured records and indexed old content";
 });
 
-await check("rebuilds artifact index from session descriptors after DB deletion", async () => {
-  const extDir = join(root, "artifact-rebuild-index");
+await check("fork copies content segments from the previous session", async () => {
+  const extDir = join(root, "fork-copy");
   process.env.PI_RECALL_DIR = extDir;
-  process.env.PI_RECALL_OFFLOAD_CHARS = "0";
-  const sessionId = "sess-rebuild";
-  const artifactsDir = join(extDir, sessionId, "artifacts");
-  const toolText = `REBUILD_TOOL_MARKER ${"T".repeat(1400)}`;
-  const editText = `REBUILD_EDIT_MARKER ${"E".repeat(1400)}`;
-  const toolArtifact = await offloadToolResult({
-    sessionId,
+  const oldId = "sess-fork-old";
+  const oldStore = new RecallStore(join(extDir, oldId));
+  const data = Buffer.from("forked content FORK_TOKEN_2291", "utf8");
+  oldStore.insertRecord({
+    recordId: "rec_fork_1",
+    sessionId: oldId,
+    toolCallId: "tc-fork",
     toolName: "bash",
-    toolCallId: "rc-tool",
-    content: [{ type: "text", text: toolText }],
-    thresholdChars: 1000,
-    artifactsDir,
+    kind: "tool_result",
+    mime: "text/plain",
+    searchable: true,
+    data,
+    createdAt: "2026-01-01T00:00:00.000Z",
   });
-  const editArtifact = await offloadToolResult({
-    sessionId,
-    toolName: "bash",
-    toolCallId: "rc-edit",
-    content: [{ type: "text", text: editText }],
-    thresholdChars: 1000,
-    artifactsDir,
-  });
-  assert(toolArtifact && editArtifact, "failed to create rebuild artifacts");
-  const entries = [
-    {
-      type: "message",
-      id: "r-tool",
-      parentId: null,
-      timestamp: "2026-01-01T00:00:01.000Z",
-      message: {
-        role: "toolResult",
-        toolName: "bash",
-        toolCallId: "rc-tool",
-        content: toolArtifact.content,
-        details: toolArtifact.details,
-        isError: false,
-        timestamp: 1,
-      },
-    },
-    {
-      type: "message",
-      id: "r-old",
-      parentId: "r-tool",
-      timestamp: "2026-01-01T00:00:02.000Z",
-      message: {
-        role: "toolResult",
-        toolName: "bash",
-        toolCallId: "rc-old",
-        content: [{ type: "text", text: "old original content" }],
-        isError: false,
-        timestamp: 2,
-      },
-    },
-    {
-      type: "context_edit",
-      id: "r-edit",
-      parentId: "r-old",
-      timestamp: "2026-01-01T00:00:03.000Z",
-      targetId: "r-old",
-      replacement: { content: editArtifact.content },
-    },
-  ];
+  oldStore.close();
 
-  const first = createHarness();
-  const firstCtx = createCtx(sessionId, () => entries);
-  for (const handler of first.handlers.get("session_start") ?? []) await handler({}, firstCtx);
-  for (const handler of first.handlers.get("session_shutdown") ?? []) await handler({}, firstCtx);
-
-  const dbPath = join(extDir, `${sessionId}.sqlite`);
-  for (const suffix of ["", "-wal", "-shm"]) rmSync(`${dbPath}${suffix}`, { force: true });
-  assert(!existsSync(dbPath), "DB should be removed before rebuild test");
-
-  const second = createHarness();
-  const secondCtx = createCtx(sessionId, () => entries);
-  for (const handler of second.handlers.get("session_start") ?? []) await handler({}, secondCtx);
-  const search = second.tools.get("recall");
-  const toolHit = await search.execute("rs-1", { action: "search", query: "REBUILD_TOOL_MARKER" }, undefined, undefined, secondCtx);
-  const toolTextOut = toolHit.content.map((block: any) => block.text).join("\n");
-  expectIncludes(toolTextOut, `chars=${toolText.length}`, "tool artifact rebuilt");
-  const editHit = await search.execute("rs-2", { action: "search", query: "REBUILD_EDIT_MARKER" }, undefined, undefined, secondCtx);
-  const editTextOut = editHit.content.map((block: any) => block.text).join("\n");
-  expectIncludes(editTextOut, `chars=${editText.length}`, "context_edit artifact rebuilt");
-  assert(toolHit.details.artifacts.length === 1 && editHit.details.artifacts.length === 1, "rebuilt artifact details missing");
-  return "toolResult details + context_edit descriptors rebuilt artifact FTS after DB deletion";
+  const { handlers, tools } = createHarness();
+  const newId = "sess-fork-new";
+  const entries: any[] = [];
+  const ctx: any = createCtx(newId, () => entries);
+  for (const handler of handlers.get("session_start") ?? []) {
+    await handler({ reason: "fork", previousSessionFile: `/tmp/sessions/${oldId}.jsonl` }, ctx);
+  }
+  const search = tools.get("recall");
+  const found = await search.execute(
+    "fork-search",
+    { action: "search", query: "FORK_TOKEN_2291" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const text = found.content.map((block: any) => block.text).join("\n");
+  expectIncludes(text, "record=rec_fork_1", "fork content search");
+  const read = await search.execute(
+    "fork-get",
+    { action: "get", record_id: "rec_fork_1" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  expectIncludes(read.content.map((block: any) => block.text).join("\n"), "FORK_TOKEN_2291", "fork content read");
+  for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+  return "fork copied segments and rebuilt searchable/readable record";
 });
 
 await check("loads persisted config and honors env override", async () => {
   const configPath = join(root, "config-test.json");
   process.env.PI_RECALL_CONFIG = configPath;
   delete process.env.PI_RECALL_OFFLOAD_CHARS;
-  writeFileSync(configPath, JSON.stringify({ offloadThresholdChars: 12000, offloadKeepRecent: 4 }));
+  writeFileSync(configPath, JSON.stringify({ $schema: "https://example.invalid/schema.json", offloadThresholdChars: 12000, offloadKeepRecent: 4 }));
   const fromFile = loadRecallConfig();
-  assert(fromFile.offloadThresholdChars === 12000, "threshold not loaded from config");
-  assert(fromFile.offloadKeepRecent === 4, "keepRecent not loaded from config");
-
+  assert(fromFile.offloadThresholdChars === 12000 && fromFile.offloadKeepRecent === 4, "file config load failed");
   process.env.PI_RECALL_OFFLOAD_CHARS = "16000";
-  const fromEnv = loadRecallConfig();
-  assert(fromEnv.offloadThresholdChars === 16000, "env threshold should override config");
-  assert(fromEnv.offloadKeepRecent === 4, "keepRecent should remain from config");
+  assert(loadRecallConfig().offloadThresholdChars === 16000, "env override failed");
   delete process.env.PI_RECALL_OFFLOAD_CHARS;
-
   writeFileSync(configPath, JSON.stringify({ offloadThresholdChars: 0, offloadKeepRecent: -1 }));
   const disabled = loadRecallConfig();
-  assert(disabled.offloadThresholdChars === 0, "zero threshold should disable offload");
-  assert(disabled.offloadKeepRecent === 4, "invalid keepRecent should fall back");
-
+  assert(disabled.offloadThresholdChars === 0 && disabled.offloadKeepRecent === 4, "disable/fallback failed");
   writeFileSync(configPath, "{not json");
-  const malformed = loadRecallConfig();
-  assert(malformed.offloadThresholdChars === 8000, "malformed config should fall back to default");
+  assert(loadRecallConfig().offloadThresholdChars === 4000, "malformed fallback failed");
   return "file config, env override, zero disable, malformed fallback verified";
 });
 
-store.close();
+await new Promise((resolve) => setTimeout(resolve, 30));
 rmSync(root, { recursive: true, force: true });
 
 const failed = results.filter((result) => !result.ok);

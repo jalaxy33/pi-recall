@@ -8,7 +8,7 @@ export interface RecallConfig {
 }
 
 export const DEFAULT_RECALL_CONFIG: RecallConfig = {
-  offloadThresholdChars: 8000,
+  offloadThresholdChars: 4000,
   offloadKeepRecent: 4,
 };
 

@@ -4,9 +4,9 @@
  * with pointers to hidden entries; the default summary stays untouched.
  */
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { cpSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -14,10 +14,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 
-import { extractArtifactDescriptors } from "./artifact-rebuild.ts";
-import { offloadToolResult, type ContentBlockLike } from "./artifacts.ts";
+import { captureToolResult, type ContentBlockLike } from "./capture.ts";
 import { buildCompactionEvidence } from "./compaction-index.ts";
 import { loadRecallConfig } from "./config.ts";
+import { assertNodeRuntime } from "./content.ts";
 import { selectOldToolResults } from "./offload-old.ts";
 import { RecallStore, truncateText, type EventRow } from "./store.ts";
 import { entryToText } from "./text.ts";
@@ -37,12 +37,14 @@ function sessionFileName(sessionId: string): string {
   return `${safe.slice(0, 80)}-${hash}`;
 }
 
-function defaultDbPath(sessionId: string): string {
-  return join(recallBaseDir(), `${sessionFileName(sessionId)}.sqlite`);
+function sessionDir(sessionId: string): string {
+  return join(recallBaseDir(), sessionFileName(sessionId));
 }
 
-function sessionArtifactsDir(sessionId: string): string {
-  return join(recallBaseDir(), sessionFileName(sessionId), "artifacts");
+function previousSessionId(sessionFile: string | undefined): string | undefined {
+  if (!sessionFile) return undefined;
+  const name = basename(sessionFile).replace(/\.jsonl$/, "");
+  return name || undefined;
 }
 
 interface OffloadDefaults {
@@ -138,50 +140,27 @@ function offloadHelp(defaults: OffloadDefaults): string {
 }
 
 const recallSchema = Type.Object({
-  action: Type.Union([Type.Literal("search"), Type.Literal("get")], {
-    description: "search: find entries/artifacts; get: read one entry by entry_id.",
-  }),
-  query: Type.Optional(
-    Type.String({
-      description: "search: 1-3 distinctive keywords or a short phrase.",
-    }),
-  ),
-  entry_id: Type.Optional(
-    Type.String({
-      description: "get: entry ID from action=search.",
-    }),
-  ),
-  role: Type.Optional(
-    Type.String({
-      description: "search: optional role filter, e.g. user, assistant, toolResult.",
-    }),
-  ),
-  limit: Type.Optional(
-    Type.Number({
-      description: "search: max results 1-20, default 5.",
-    }),
-  ),
-  before: Type.Optional(
-    Type.Number({
-      description: "get: neighbor entries before target, max 5.",
-    }),
-  ),
-  after: Type.Optional(
-    Type.Number({
-      description: "get: neighbor entries after target, max 5.",
-    }),
-  ),
-  max_chars: Type.Optional(
-    Type.Number({
-      description: "search: snippet max (default 600); get: total max (default 8000).",
-    }),
-  ),
+  action: Type.String({ enum: ["search", "get"] }),
+  query: Type.Optional(Type.String({ description: "required for search" })),
+  kind: Type.Optional(Type.String({ description: "filter: spill|tool_result|image|structured" })),
+  tool: Type.Optional(Type.String({ description: "filter by tool name" })),
+  entry_id: Type.Optional(Type.String({ description: "entry; with before/after" })),
+  record_id: Type.Optional(Type.String()),
+  chunk_id: Type.Optional(Type.Number()),
+  cursor: Type.Optional(Type.String({ description: "continuation from search/get" })),
+  role: Type.Optional(Type.String({ description: "filter entry role" })),
+  limit: Type.Optional(Type.Number({ description: "1-20; default 5" })),
+  before: Type.Optional(Type.Number({ description: "entry neighbors; max 5" })),
+  after: Type.Optional(Type.Number({ description: "entry neighbors; max 5" })),
+  max_chars: Type.Optional(Type.Number({ description: "search 600; get 8000" })),
 });
 
 export default function recall(pi: ExtensionAPI) {
+  assertNodeRuntime();
   const config = loadRecallConfig();
   let store: RecallStore | undefined;
   let storeSessionId: string | undefined;
+  let indexTimer: ReturnType<typeof setTimeout> | undefined;
   let lastError = "";
 
   const getStore = (sessionId: string): RecallStore => {
@@ -191,7 +170,7 @@ export default function recall(pi: ExtensionAPI) {
       storeSessionId = undefined;
     }
     if (!store) {
-      store = new RecallStore(defaultDbPath(sessionId));
+      store = new RecallStore(sessionDir(sessionId));
       storeSessionId = sessionId;
     }
     return store;
@@ -246,36 +225,62 @@ export default function recall(pi: ExtensionAPI) {
     }
   };
 
-  const restoreArtifacts = async (ctx: ExtensionContext): Promise<void> => {
-    try {
-      const sessionId = ctx.sessionManager.getSessionId();
-      const descriptors = extractArtifactDescriptors(ctx.sessionManager.getEntries());
-      if (descriptors.length === 0) return;
-      const current = getStore(sessionId);
-      for (const descriptor of descriptors) {
-        if (current.hasArtifact(sessionId, descriptor.artifactId)) continue;
-        try {
-          const text = await readFile(descriptor.path, "utf8");
-          const sha256 = createHash("sha256").update(text).digest("hex");
-          if (descriptor.sha256 && descriptor.sha256 !== sha256) continue;
-          current.insertArtifact({
-            artifactId: descriptor.artifactId,
-            sessionId,
-            toolCallId: descriptor.toolCallId,
-            toolName: descriptor.toolName,
-            path: descriptor.path,
-            chars: text.length,
-            lines: descriptor.lines ?? text.split(/\r?\n/).length,
-            sha256: descriptor.sha256 ?? sha256,
-            createdAt: descriptor.createdAt ?? new Date().toISOString(),
-            text,
-          });
-        } catch {
-          // Missing or unreadable artifact file: leave it out of the FTS index.
+  const scheduleIndexing = (ctx: ExtensionContext): void => {
+    if (indexTimer) return;
+    const sessionId = ctx.sessionManager.getSessionId();
+    const tick = () => {
+      indexTimer = undefined;
+      try {
+        const current = getStore(sessionId);
+        const result = current.indexPending(sessionId, 32);
+        if (result.remaining > 0) {
+          indexTimer = setTimeout(tick, 0);
         }
+      } catch (error) {
+        notifyError(ctx, error);
       }
-    } catch (error) {
-      notifyError(ctx, error);
+    };
+    indexTimer = setTimeout(tick, 0);
+  };
+
+  const insertCapture = (
+    current: RecallStore,
+    sessionId: string,
+    toolCallId: string,
+    toolName: string,
+    capture: NonNullable<Awaited<ReturnType<typeof captureToolResult>>>,
+  ): void => {
+    const createdAt = new Date().toISOString();
+    for (const part of capture.records) {
+      current.insertRecord({
+        recordId: part.recordId,
+        sessionId,
+        toolCallId,
+        toolName,
+        kind: part.kind,
+        mime: part.mime,
+        searchable: part.searchable,
+        data: part.data,
+        filePath: part.filePath,
+        createdAt,
+        sourcePath: part.sourcePath,
+      });
+    }
+  };
+
+  const copyForkContent = (_event: unknown, ctx: ExtensionContext): void => {
+    const event = _event as { reason?: string; previousSessionFile?: string };
+    if (event?.reason !== "fork") return;
+    const oldId = previousSessionId(event.previousSessionFile);
+    const newId = ctx.sessionManager.getSessionId();
+    if (!oldId || oldId === newId) return;
+    const oldContent = join(sessionDir(oldId), "content");
+    const newContent = join(sessionDir(newId), "content");
+    if (!existsSync(oldContent) || existsSync(newContent)) return;
+    try {
+      cpSync(oldContent, newContent, { recursive: true });
+    } catch {
+      // Fork content copy is best-effort; the old session remains readable on this machine.
     }
   };
 
@@ -319,13 +324,22 @@ export default function recall(pi: ExtensionAPI) {
     }
   };
 
-  pi.on("session_start", async (_event, ctx) => {
-    syncSession(ctx);
-    await restoreArtifacts(ctx);
+  pi.on("session_start", async (event, ctx) => {
+    try {
+      copyForkContent(event, ctx);
+      syncSession(ctx);
+      const sessionId = ctx.sessionManager.getSessionId();
+      const current = getStore(sessionId);
+      current.rebuildFromSegments(sessionId);
+      scheduleIndexing(ctx);
+    } catch (error) {
+      notifyError(ctx, error);
+    }
   });
 
   pi.on("turn_end", async (_event, ctx) => {
     syncSession(ctx);
+    scheduleIndexing(ctx);
   });
 
   pi.on("session_compact", async (event, ctx) => {
@@ -335,45 +349,33 @@ export default function recall(pi: ExtensionAPI) {
 
   pi.on("session_tree", async (_event, ctx) => {
     syncSession(ctx);
+    scheduleIndexing(ctx);
   });
 
   pi.on("tool_result", async (event, ctx) => {
     // Offloading a nested call would change what a codemode script sees.
     if (event.parentToolCallId) return;
-    const thresholdChars = config.offloadThresholdChars;
-    if (thresholdChars <= 0) return;
     try {
       const sessionId = ctx.sessionManager.getSessionId();
-      const result = await offloadToolResult({
+      const capture = await captureToolResult({
         sessionId,
         toolName: event.toolName,
         toolCallId: event.toolCallId,
         input: event.input,
         content: event.content as ContentBlockLike[],
         details: event.details,
-        thresholdChars,
-        artifactsDir: sessionArtifactsDir(sessionId),
+        structuredContent: event.structuredContent,
+        thresholdChars: config.offloadThresholdChars,
       });
-      if (!result) return;
-      getStore(sessionId).insertArtifact({
-        artifactId: result.artifactId,
-        sessionId,
-        toolCallId: event.toolCallId,
-        toolName: event.toolName,
-        path: result.artifactPath,
-        chars: result.chars,
-        lines: result.lines,
-        sha256: result.sha256,
-        createdAt: new Date().toISOString(),
-        text: result.text,
-      });
-      return {
-        content: result.content as typeof event.content,
-        details: result.details,
-        ...(event.structuredContent !== undefined
-          ? { structuredContent: event.structuredContent }
-          : {}),
-      };
+      if (!capture) return;
+      insertCapture(getStore(sessionId), sessionId, event.toolCallId, event.toolName, capture);
+      scheduleIndexing(ctx);
+      const patch: Record<string, unknown> = { details: capture.details };
+      if (capture.replaceContent) {
+        patch.content = capture.content as typeof event.content;
+        if (event.structuredContent !== undefined) patch.structuredContent = event.structuredContent;
+      }
+      return patch;
     } catch (error) {
       notifyError(ctx, error);
       return;
@@ -381,6 +383,10 @@ export default function recall(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
+    if (indexTimer) {
+      clearTimeout(indexTimer);
+      indexTimer = undefined;
+    }
     store?.close();
     store = undefined;
     storeSessionId = undefined;
@@ -388,7 +394,7 @@ export default function recall(pi: ExtensionAPI) {
 
   type OffloadOptions = { apply: boolean; thresholdChars: number; keepRecent: number };
   const offloadDefaults = () => ({
-    thresholdChars: config.offloadThresholdChars > 0 ? config.offloadThresholdChars : 8000,
+    thresholdChars: config.offloadThresholdChars > 0 ? config.offloadThresholdChars : 4000,
     keepRecent: config.offloadKeepRecent,
   });
   const computeSelection = (ctx: ExtensionContext, options: OffloadOptions) => {
@@ -432,36 +438,25 @@ export default function recall(pi: ExtensionAPI) {
     let offloaded = 0;
     let savedChars = 0;
     for (const item of selection.selected) {
-      const result = await offloadToolResult({
+      const capture = await captureToolResult({
         sessionId,
         toolName: item.toolName,
         toolCallId: item.toolCallId,
         content: item.content as ContentBlockLike[],
         details: item.details,
         thresholdChars: options.thresholdChars,
-        artifactsDir: sessionArtifactsDir(sessionId),
       });
-      if (!result) continue;
-      store.insertArtifact({
-        artifactId: result.artifactId,
-        sessionId,
-        toolCallId: item.toolCallId,
-        toolName: item.toolName,
-        path: result.artifactPath,
-        chars: result.chars,
-        lines: result.lines,
-        sha256: result.sha256,
-        createdAt: new Date().toISOString(),
-        text: result.text,
-      });
-      manager.appendContextEdit(item.entryId, { content: result.content as any[] });
-      const descriptorChars = result.content.reduce(
+      if (!capture || !capture.replaceContent) continue;
+      insertCapture(store, sessionId, item.toolCallId, item.toolName, capture);
+      manager.appendContextEdit(item.entryId, { content: capture.content as any[] });
+      const descriptorChars = capture.content.reduce(
         (sum, block) => sum + (typeof block.text === "string" ? block.text.length : 0),
         0,
       );
       savedChars += Math.max(0, item.rawText.length - descriptorChars);
       offloaded++;
     }
+    scheduleIndexing(ctx);
     return { offloaded, savedChars };
   };
   const appliedText = (result: { offloaded: number; savedChars: number }) =>
@@ -535,7 +530,7 @@ export default function recall(pi: ExtensionAPI) {
     }
     const ok = await ctx.ui.confirm(
       "Apply recall offload?",
-      `${dryRunText(selection, options)}\n\nThis replaces old entries with artifact pointers and rebuilds the prompt prefix once.`,
+      `${dryRunText(selection, options)}\n\nThis replaces old entries with content pointers and rebuilds the prompt prefix once.`,
     );
     if (!ok) return;
     const result = await applySelection(selection, options, ctx);
@@ -544,7 +539,7 @@ export default function recall(pi: ExtensionAPI) {
 
   pi.registerCommand("recall-offload", {
     description:
-      "Dry-run or offload old large tool results to artifacts; try /recall-offload help or menu",
+      "Dry-run or offload old large tool results to content records; try /recall-offload help or menu",
     getArgumentCompletions: (argumentText) => {
       const defaults = offloadDefaults();
       const hasTrailingSpace = /\s$/.test(argumentText);
@@ -659,8 +654,8 @@ export default function recall(pi: ExtensionAPI) {
     name: "recall",
     label: "Recall",
     description:
-      "Search this session's raw history and offloaded artifacts (action=search), including entries hidden by compaction, or read an exact entry by entry_id (action=get). For artifact path hits use the built-in read tool.",
-    promptSnippet: "Search session history or get an exact entry by id",
+      "Search session history and captured content, or read exact entries/records by id/cursor.",
+    promptSnippet: "Search raw session history or get exact entries and captured content records",
     promptGuidelines: [
       "Use recall for earlier details missing from context or summary; do not answer from memory.",
     ],
@@ -681,25 +676,26 @@ export default function recall(pi: ExtensionAPI) {
           limit,
           maxChars: params.max_chars,
         });
-        const artifacts = store.searchArtifacts({
+        const records = store.searchRecords({
           query,
           sessionId,
           role: params.role,
+          kind: params.kind,
+          tool: params.tool,
           limit,
           maxChars: params.max_chars,
         });
-        const total = events.length + artifacts.length;
+        const total = events.length + records.length;
         if (total === 0) {
           return {
-            content: [{ type: "text", text: "No matching history entries in this session." }],
-            details: { results: [], artifacts: [], totalEvents: 0, totalArtifacts: 0 },
+            content: [{ type: "text", text: "No matching history entries or content records in this session." }],
+            details: { results: [], records: [], totalEvents: 0, totalRecords: 0 },
           };
         }
-        // Keep artifact hits visible when both entries and artifacts match.
-        const eventQuota = events.length > 0 && artifacts.length > 0 ? Math.ceil(limit / 2) : limit;
+        const eventQuota = events.length > 0 && records.length > 0 ? Math.ceil(limit / 2) : limit;
         const takeEvents = events.slice(0, Math.min(events.length, eventQuota));
-        const takeArtifacts = artifacts.slice(0, Math.max(0, limit - takeEvents.length));
-        const remaining = limit - takeEvents.length - takeArtifacts.length;
+        const takeRecords = records.slice(0, Math.max(0, limit - takeEvents.length));
+        const remaining = limit - takeEvents.length - takeRecords.length;
         if (remaining > 0 && takeEvents.length < events.length) {
           takeEvents.push(...events.slice(takeEvents.length, takeEvents.length + remaining));
         }
@@ -715,59 +711,113 @@ export default function recall(pi: ExtensionAPI) {
             ].join("\n"),
           );
         }
-        for (const hit of takeArtifacts) {
+        for (const hit of takeRecords) {
           const line = hit.matchLine ? ` line=${hit.matchLine}` : "";
+          const source = hit.sourcePath ? ` source=spill` : "";
           lines.push(
             [
-              `[${index++}] artifact=${hit.artifactId} tool=${hit.toolName} path=${hit.path} ` +
-                `chars=${hit.chars} lines=${hit.lines}${line}`,
+              `[${index++}] record=${hit.recordId} chunk_id=${hit.chunkId} kind=${hit.kind} ` +
+                `tool=${hit.toolName} chars=${hit.chars} lines=${hit.lines}${line}${source}`,
               hit.snippet,
-              `Use read({path, offset, limit}) for exact artifact lines.`,
+              `cursor=${hit.cursor}`,
             ].join("\n"),
           );
         }
         const header =
-          `Found ${events.length} entry result(s) and ${artifacts.length} artifact result(s); ` +
-          `showing ${takeEvents.length + takeArtifacts.length}. ` +
-          `Use recall with action="get" for entry_id or read for artifact path.\n\n`;
+          `Found ${events.length} entry result(s) and ${records.length} record result(s); ` +
+          `showing ${takeEvents.length + takeRecords.length}. ` +
+          `Use recall with action="get" with entry_id, record_id, chunk_id, or cursor.\n\n`;
         return {
           content: [{ type: "text", text: header + lines.join("\n\n") }],
           details: {
             results: takeEvents,
-            artifacts: takeArtifacts,
+            records: takeRecords,
             totalEvents: events.length,
-            totalArtifacts: artifacts.length,
+            totalRecords: records.length,
           },
         };
       }
 
       if (params.action === "get") {
         const entryId = params.entry_id?.trim();
-        if (!entryId) {
-          throw new Error("recall action=get requires entry_id");
+        if (entryId) {
+          const rows = getStore(sessionId).read({
+            sessionId,
+            entryId,
+            before: params.before,
+            after: params.after,
+          });
+          const maxChars = Math.min(100000, Math.max(20, Math.floor(params.max_chars ?? 8000)));
+          const rendered = rows
+            .map((row) => {
+              const tool = row.toolName ? ` tool=${row.toolName}` : "";
+              return (
+                `[entry=${row.entryId} seq=${row.seq} time=${row.timestamp ?? "-"} ` +
+                `role=${row.role}${tool}]\n${row.text}`
+              );
+            })
+            .join("\n\n");
+          const result = truncateText(rendered, maxChars);
+          return {
+            content: [{ type: "text", text: result.text }],
+            details: {
+              entryIds: rows.map((row) => row.entryId),
+              truncated: result.truncated,
+            },
+          };
         }
-        const rows = getStore(sessionId).read({
+        const recordId = params.record_id?.trim();
+        const cursor = params.cursor?.trim();
+        if (!recordId && params.chunk_id === undefined && !cursor) {
+          throw new Error(
+            "recall action=get requires entry_id, record_id, chunk_id, or cursor",
+          );
+        }
+        const result = getStore(sessionId).readRecord({
           sessionId,
-          entryId,
-          before: params.before,
-          after: params.after,
+          recordId,
+          chunkId: params.chunk_id,
+          cursor,
+          maxChars: params.max_chars,
         });
-        const maxChars = Math.min(20000, Math.max(20, Math.floor(params.max_chars ?? 8000)));
-        const rendered = rows
-          .map((row) => {
-            const tool = row.toolName ? ` tool=${row.toolName}` : "";
-            return (
-              `[entry=${row.entryId} seq=${row.seq} time=${row.timestamp ?? "-"} ` +
-              `role=${row.role}${tool}]\n${row.text}`
-            );
-          })
-          .join("\n\n");
-        const result = truncateText(rendered, maxChars);
+        if (result.base64 !== undefined) {
+          const header =
+            `[record=${result.record.recordId} kind=${result.record.kind} ` +
+            `mime=${result.record.mime} bytes=${result.record.bytes}]`;
+          return {
+            content: [
+              { type: "text", text: header },
+              {
+                type: "image" as const,
+                data: result.base64,
+                mimeType: result.mimeType ?? result.record.mime,
+              },
+            ],
+            details: {
+              recordId: result.record.recordId,
+              kind: result.record.kind,
+              mime: result.record.mime,
+              chunkId: result.chunkId,
+            },
+          };
+        }
+        const header =
+          `[record=${result.record.recordId} kind=${result.record.kind} ` +
+          `tool=${result.record.toolName} chunk_id=${result.chunkId} ` +
+          `chunk=${result.chunkIndex + 1}/${result.record.chunkCount}` +
+          (result.startLine > 0 ? ` line=${result.startLine}` : "") +
+          ` chars=${result.record.chars} lines=${result.record.lines}]`;
+        const footer = result.nextCursor
+          ? `\n\n[... truncated; next_cursor=${result.nextCursor}]`
+          : "";
         return {
-          content: [{ type: "text", text: result.text }],
+          content: [{ type: "text", text: `${header}\n${result.text ?? ""}${footer}` }],
           details: {
-            entryIds: rows.map((row) => row.entryId),
+            recordId: result.record.recordId,
+            chunkId: result.chunkId,
+            chunkIndex: result.chunkIndex,
             truncated: result.truncated,
+            nextCursor: result.nextCursor,
           },
         };
       }

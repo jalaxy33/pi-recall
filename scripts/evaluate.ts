@@ -196,7 +196,7 @@ function percent(part: number, total: number): string {
 
 function evaluateSession(session: ParsedSession, samplesLimit: number) {
   const temp = mkdtempSync(join(tmpdir(), "pi-recall-eval-"));
-  const store = new RecallStore(join(temp, "history.sqlite"));
+  const store = new RecallStore(join(temp, "eval-session"));
   try {
     const rows: EventRow[] = [];
     const textChars = new Map<string, number>();

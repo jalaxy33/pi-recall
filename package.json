@@ -1,7 +1,7 @@
 {
   "name": "@jalaxy33/pi-recall",
-  "version": "0.2.0",
-  "description": "Per-session local history, tool-result offload, and context recall tools for Pi",
+  "version": "0.3.0",
+  "description": "Per-session lossless agent memory: chunked content store, retrieval tools, and compaction pointers for Pi",
   "license": "MIT",
   "type": "module",
   "exports": {
@@ -11,6 +11,7 @@
     "src",
     "docs",
     "prompts",
+    "schema",
     "README.md",
     "LICENSE"
   ],
@@ -63,6 +64,7 @@
     "test:all": "bun run test/run.ts && bun run test/e2e.ts",
     "typecheck": "tsc --noEmit",
     "eval": "bun run scripts/evaluate.ts",
+    "eval:content": "bun run scripts/evaluate-content.ts",
     "prepublishOnly": "bun run typecheck && bun run test:all"
   }
 }

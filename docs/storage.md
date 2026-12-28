@@ -1,78 +1,84 @@
-# Storage and Recovery
+# Storage
 
-## Paths
+## Location
 
-Default storage root:
-
-```text
-~/.pi/agent/recall/sessions/
-  <session-id>.sqlite
-  <session-id>.sqlite-wal
-  <session-id>.sqlite-shm
-  <session-id>/
-    artifacts/
-      <artifact-id>.txt
-```
-
-Overrides:
-
-- `PI_RECALL_DIR` changes the base directory.
-- `PI_RECALL_CONFIG` changes the config path (`~/.pi/agent/recall.json` by default).
-
-Artifacts are session-scoped and not shared across sessions.
-
-## SQLite schema
-
-### `sessions`
-
-Tracks last indexed session-entry sequence and session file path.
-
-### `events` / `events_fts`
-
-- One row per model-visible session message/content entry:
-  - `session_id`, `entry_id`, `parent_id`, `seq`, `timestamp`, `role`, `kind`, `tool_name`, `text`.
-- `events_fts` is FTS5 with trigram tokenizer for substring/CJK matching.
-- Triggers keep FTS in sync on insert/update/delete.
-
-### `artifacts` / `artifacts_fts`
-
-- One row per offloaded tool result:
-  - `artifact_id`, `session_id`, `tool_call_id`, `tool_name`, `path`, `chars`, `lines`, `sha256`, `created_at`, `text`.
-- `artifacts_fts` is FTS5 with trigram tokenizer over full artifact text.
-- Full text is stored in SQLite for search; the artifact file remains the byte source of truth.
-
-## Artifact descriptor
-
-When a large top-level tool result is offloaded, the persisted tool result content becomes:
+Base directory: `~/.pi/agent/recall/sessions` (override with `PI_RECALL_DIR`).
 
 ```text
-<artifact id="art_..." tool="bash" chars="20803" lines="401" sha256="..." path="/.../artifacts/art_....txt">
-input: ...
-head:
-...first preview...
-tail:
-...last preview...
-</artifact>
+sessions/<session-id>/
+  index.sqlite
+  index.sqlite-wal
+  index.sqlite-shm
+  content/segments/000001.pack
+  content/segments/000002.pack
 ```
 
-Images and structured tool metadata are preserved separately by the `tool_result` hook (`structuredContent`, original `details` merged with `recallArtifact`). Nested tool results (`parentToolCallId` set) are never offloaded.
+Session ids are sanitized for filenames; collisions are avoided with a short hash suffix.
 
-## Rebuild semantics
+Old versions stored `<session>.sqlite` and `<session>/artifacts/*.txt`. Those are obsolete and can be
+deleted; the new code does not read them.
 
-On `session_start`:
+## Segment pack format
 
-1. Events are incrementally indexed from current session entries.
-2. Missing artifact rows are reconstructed from descriptors found in:
-   - `toolResult` message `details.recallArtifact`;
-   - `<artifact ...>` descriptor text inside `context_edit` replacements.
-3. Each artifact file is read and its `sha256` checked when provided.
-4. Missing/corrupt artifact files are skipped without blocking session start.
+Segments are append-only and immutable. Session directories use mode 0700 and index/segment files
+use mode 0600 where supported. Duplicate chunk payloads are stored as reference headers (`ref`) that
+point at the existing segment offset instead of repeating the payload. Each chunk record is:
 
-To rebuild from scratch, remove the session's `.sqlite*` files and reopen the session.
+```text
+uint32le header_length
+header_length bytes UTF-8 JSON SegmentHeader
+storedSize bytes payload
+```
 
-## Known limitations
+`SegmentHeader` fields:
 
-- Artifact files are not copied when sessions are forked/cloned; descriptors keep absolute paths. Keep the original artifact directory if forked sessions need old artifacts.
-- Deleting a session does not currently garbage-collect its artifact directory.
-- Export/share includes session descriptors but not artifact file contents.
-- SQLite/artifacts may contain sensitive session data; treat them as private local files.
+- `version`, `recordId`, `sessionId`, `chunkIndex`, `chunkCount`;
+- `toolCallId`, `toolName`, `kind`, `mime`, `searchable`;
+- `createdAt`, optional `sourcePath`;
+- `recordChars`, `recordLines`, `recordBytes`, `recordSha256`;
+- `chunkSha256`, `codec` (`zstd` or `raw`), `rawSize`, `storedSize`;
+- `startByte`, `endByte`, `startLine`, `endLine`;
+- optional `ref` for deduplicated chunks pointing at an existing `ChunkLocation`.
+
+Segments rotate at 64MB (`MAX_SEGMENT_BYTES`). Chunk payloads are capped at ~64KB
+(`CHUNK_BYTES`); text chunks end at newline boundaries where possible and split giant single lines
+on UTF-8 boundaries.
+
+Compression uses `node:zlib` zstd when it makes the chunk smaller; incompressible chunks are stored
+as `raw`.
+
+## SQLite tables
+
+- `sessions(session_id, session_file, last_seq, updated_at)`
+- `events` + `events_fts` (trigram FTS over entry text)
+- `records(record_id, session_id, entry_id, tool_call_id, tool_name, kind, mime, searchable, chars,
+  lines, bytes, sha256, chunk_count, created_at, source_path)`
+- `chunks(rowid, record_id, session_id, chunk_index, segment_id, offset, stored_size, raw_size,
+  codec, sha256, start_byte, end_byte, start_line, end_line, indexed)`
+- `chunks_fts` contentless FTS5 trigram (`text`, `content=''`), rowid = `chunks.rowid`
+
+Index SQLite is WAL mode. Content text is not stored in SQLite; only metadata and FTS terms.
+
+## Read path
+
+Record search returns chunk ids from `chunks_fts`, or scans pending/unindexed chunks when needed.
+Reading a chunk:
+
+1. Look up `segment_id`, `offset`, `stored_size`, `raw_size`, `codec` in `chunks`.
+2. Read exact bytes from `content/segments/<segment_id>.pack` at offset.
+3. Decode zstd/raw, verify raw size.
+4. Build snippet/line from the decoded chunk; continuation returns a cursor.
+
+## Rebuild
+
+Delete `index.sqlite*` and restart/resume the session:
+
+- events are re-indexed from Pi session entries at `session_start`;
+- `rebuildFromSegments` scans segment headers and inserts missing `records`/`chunks` metadata;
+- pending chunk FTS is rebuilt by the background indexing queue;
+- content bytes are never in SQLite, so deleting the index loses no captured content.
+
+## Deletion
+
+Session deletion is manual: remove the session's `recall/sessions/<session-id>/` directory. Raw Pi
+JSONL is separate and untouched. There is no cross-session garbage collector.

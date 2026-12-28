@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/jalaxy33/pi-recall/main/schema/recall.schema.json",
+  "title": "pi-recall configuration",
+  "description": "Configuration for the pi-recall Pi extension (~/.pi/agent/recall.json).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference for editor validation."
+    },
+    "offloadThresholdChars": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 4000,
+      "description": "Replace tool results larger than this many characters in the model context with a descriptor; 0 disables context replacement but still captures spills, images, and structured content."
+    },
+    "offloadKeepRecent": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 4,
+      "description": "Default number of recent eligible large tool results kept by /recall-offload."
+    }
+  }
+}

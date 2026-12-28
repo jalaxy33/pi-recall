@@ -2,58 +2,59 @@
 
 ## Install
 
-From npm:
-
 ```sh
 pi install npm:@jalaxy33/pi-recall
 ```
 
-From GitHub:
+Or from Git:
 
 ```sh
 pi install git:github.com/jalaxy33/pi-recall
 ```
 
-Requires Pi and Node.js 22.19 or newer. After installing, run `/reload` in existing sessions or start a new session. Verify the `recall` tool after reload.
+Requires Pi and Node.js 22.19 or newer (built-in `node:sqlite` and zstd are required). After
+installing, run `/reload` in existing sessions or start a new session. Verify the `recall` tool.
 
-## Config
+## Configuration
 
-Config path: `~/.pi/agent/recall.json` (override with `PI_RECALL_CONFIG`). Read when the extension loads; edit then run `/reload`.
+Config path: `~/.pi/agent/recall.json` (override with `PI_RECALL_CONFIG`). Read when the extension
+loads; edit then run `/reload`. The package includes `schema/recall.schema.json`; configs can set
+`"$schema": "https://raw.githubusercontent.com/jalaxy33/pi-recall/main/schema/recall.schema.json"`
+for editor validation/completion.
 
-```json
-{
-  "offloadThresholdChars": 8000,
-  "offloadKeepRecent": 4
-}
-```
+| Key | Default | Meaning |
+|---|---|---|
+| `offloadThresholdChars` | `4000` | replace larger tool results in context; `0` disables context replacement but still captures spills/images/structured content |
+| `offloadKeepRecent` | `4` | default `--keep-recent` for `/recall-offload` |
 
-- `offloadThresholdChars`: live tool-result offload threshold in characters; `0` disables live offload (minimum nonzero 1000).
-- `offloadKeepRecent`: default `--keep-recent` for `/recall-offload`.
+Precedence for threshold: `/recall-offload` arguments > `PI_RECALL_OFFLOAD_CHARS` > config > defaults.
 
-Precedence (high to low):
+Environment:
 
-1. `/recall-offload` command-line arguments
-2. `PI_RECALL_OFFLOAD_CHARS` environment variable (threshold only)
-3. config file
-4. built-in defaults (8000 / 4)
-
-Other environment variables:
-
-- `PI_RECALL_DIR`: override storage base directory (default `~/.pi/agent/recall/sessions`).
-- `PI_RECALL_CONFIG`: override config file path.
+- `PI_RECALL_DIR`: override storage base directory.
+- `PI_RECALL_CONFIG`: override config path.
+- `PI_RECALL_OFFLOAD_CHARS`: override threshold.
 
 ## Tools
 
 ### `recall`
 
 ```text
-recall({ action: "search", query, role?, limit?, max_chars? })
-recall({ action: "get", entry_id, before?, after?, max_chars? })
+recall({ action: "search", query, kind?, tool?, role?, limit?, max_chars? })
+recall({ action: "get", entry_id?, record_id?, chunk_id?, cursor?, before?, after?, max_chars? })
 ```
 
-- `action=search`: searches the current session's indexed entries and offloaded artifacts. Results include `entry_id` (for entries) or `artifact` id/path/match line (for artifacts), plus snippets. When both match, both get result slots.
-- `action=get`: reads exact indexed entry text by `entry_id`, optionally including up to 5 neighboring entries. Truncates to `max_chars` with an explicit remaining-character notice.
-- For artifact line ranges, use the built-in `read` tool with the returned path/offset/limit.
+- `action=search`: searches current-session entries and captured content chunks. Limits: `limit`
+  1–20 default 5; `max_chars` snippet 200–4000 default 600. Results include entry hits and
+  record/chunk hits with `record_id`, `chunk_id`, line/source metadata, and a `cursor`.
+- `action=get`:
+  - `entry_id` reads exact entry text with optional `before`/`after` neighbors (max 5);
+  - `record_id` reads captured content from the start;
+  - `chunk_id` reads a specific chunk;
+  - `cursor` continues from a search hit or previous truncation;
+  - `max_chars` total output 20–100000 default 8000; truncation returns `next_cursor`.
+- Image records return an image content block; structured JSON records are searchable/readable text.
+- There is no `session_id` parameter; retrieval is always scoped to the current session.
 
 ### Explicit prompt: `/recall`
 
@@ -61,11 +62,10 @@ recall({ action: "get", entry_id, before?, after?, max_chars? })
 /recall <query>
 ```
 
-Expands a prompt that tells the model to search the current session with `recall` and read the exact hits. Optional arguments default to the current conversation's earlier details. Run `/reload` after installing or updating the package.
+Expands a prompt instructing the model to search with `recall` and read the exact hits. Without
+arguments it asks for earlier details from the current conversation.
 
 ## Command: `/recall-offload`
-
-Dry-run by default; reports old large tool results that can be moved out of the model context.
 
 ```text
 /recall-offload
@@ -77,72 +77,58 @@ Dry-run by default; reports old large tool results that can be moved out of the 
 /recall-offload menu
 ```
 
-- Positional: `[threshold] [keepRecent] [apply|dry]`.
-- `threshold`: chars; `keepRecent`: count of newest eligible results to preserve (`0` allowed).
-- Flags: `-t`/`--threshold`, `-k`/`--keep-recent`, `-a`/`--apply`, `-h`/`--help`.
-- `menu` (or `m`) opens an interactive UI menu in TUI mode:
-  - dry-run/apply with defaults or custom values;
-  - custom input titles show defaults and `leave blank to use default`;
-  - apply asks for confirmation and shows the estimated move.
-- Tab completion supports `help`, `menu`, `apply`, thresholds, keep-recent values, and flags.
+- Default is dry-run: reports eligible/selected counts and estimated token savings.
+- `apply` captures selected old tool results into content records and appends `context_edit`
+  replacements; next request rebuilds its prompt prefix once.
+- `keepRecent` keeps the most recent N eligible large outputs unchanged; `0` is allowed.
+- `menu` provides interactive selection and custom values; argument completion is supported.
 
-Important:
+## Workflows
 
-- Dry-run never appends edits.
-- Apply creates artifact files, indexes them, and appends `context_edit` pointers in the current branch.
-- Raw session JSONL is unchanged.
-- Apply changes the prompt prefix once; expect one prompt-cache rebuild, then the smaller prefix is cached again.
-- Re-running dry-run after apply only sees results not yet replaced; recent kept results may still be eligible if `keepRecent > 0`.
-
-## Typical workflows
-
-### Recover a detail lost by compaction
-
-Ask the model naturally about the earlier detail, or explicitly:
+### Recover a detail after compaction
 
 ```text
-Use recall action=search to find the earlier error, then recall action=get for exact text.
+recall({ action: "search", query: "blue-green", limit: 5 })
 ```
 
-### Inspect an offloaded artifact
-
-`recall action=search` returns something like:
+Then:
 
 ```text
-artifact=art_... tool=bash path=/.../artifacts/art_....txt chars=20803 lines=401 line=200
+recall({ action: "get", entry_id: "70ba1229", before: 1, after: 1 })
 ```
 
-Then use the built-in `read`:
+### Search inside a full captured spill
 
 ```text
-read(path=/.../artifacts/art_....txt, offset=197, limit=7)
+recall({ action: "search", query: "HOOK_SPILL_MARKER_3319", kind: "spill" })
 ```
 
-### Shrink an existing long session without summarizing
+Take the returned cursor or record id:
 
 ```text
-/recall-offload              # review
-/recall-offload 8000 4 apply # shrink old large tool results
+recall({ action: "get", cursor: "eyJyIjoi..." })
+recall({ action: "get", record_id: "rec_...", max_chars: 8000 })
 ```
+
+Continue while `next_cursor` is shown.
+
+### Inspect an image or structured result
+
+```text
+recall({ action: "search", query: "STRUCTURED_TOKEN_5521", kind: "structured" })
+recall({ action: "get", record_id: "rec_..." })
+```
+
+Image records return an image block; structured records return JSON text.
 
 ## Troubleshooting
 
-### `nothing to offload`
-
-All over-threshold tool results in the current projection were already replaced by descriptors, or none exceed the threshold. Check with `recall action=search` before lowering the threshold. Lowering below 6000 creates many descriptors; `6000` is a reasonable aggressive setting.
-
-### A search returns no artifact
-
-Artifact text is indexed only for files that were offloaded and still exist. If an artifact file was deleted, its descriptor remains but FTS rebuild skips the missing file. Check `path` on the descriptor.
-
-### Prompt cache miss after apply
-
-Expected: `context_edit` changes the context prefix once. Subsequent requests cache the new smaller prefix.
-
-### Config changes not applied
-
-Config is loaded at extension startup. Run `/reload` after editing `~/.pi/agent/recall.json`. Command-line flags and `PI_RECALL_OFFLOAD_CHARS` are evaluated separately.
-
-### Old sessions mention `history_search` / `history_read`
-
-Those are historical transcripts from before the rename. The active tool is `recall` with `action=search` / `action=get`; old text is harmless history.
+- `pi-recall requires Node.js >= 22.19.0` — run Pi with a supported Node version.
+- `pi-recall requires node:zlib zstd support` — use an official Node build with zstd.
+- `No matching history entries or content records in this session.` — try different keywords; short
+  (<3 char) queries use scan fallback and may be slower.
+- `recall action=get requires entry_id, record_id, chunk_id, or cursor` — pass a locator from search.
+- `record ... was not found in this session` — records are session-scoped; do not reuse ids across
+  sessions.
+- Old local cache from pi-recall 0.1/0.2 lives at `~/.pi/agent/recall/sessions/<id>.sqlite` and
+  `<id>/artifacts/`; remove it after upgrading.

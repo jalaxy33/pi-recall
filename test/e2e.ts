@@ -112,7 +112,7 @@ try {
 
   const activeTools = session.getActiveToolNames?.() ?? [];
   assert(activeTools.includes("recall"), `recall not active: ${activeTools.join(",")}`);
-  assert(existsSync(join(recallDir, `${manager.getSessionId()}.sqlite`)), "per-session sqlite not created at session_start");
+  assert(existsSync(join(recallDir, manager.getSessionId(), "index.sqlite")), "per-session index.sqlite not created at session_start");
 
   const result = await session.compact();
   assert(result?.summary?.includes("Test compaction summary"), "compaction did not use fake summary");

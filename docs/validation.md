@@ -1,102 +1,65 @@
 # Validation
 
-## Automated checks
+## Automated tests
 
 ```sh
-cd ~/Repos/experiments/pi-recall
-bun install
-bun run test        # unit checks
-bun run test:e2e    # real Pi SDK session + fake model stream
-bun run test:all
+bun run test:all    # unit checks + e2e compaction scenarios
 bun run typecheck
-bun run eval        # offline per-session retrieval benchmark
+bun run eval        # keyword recall benchmark over existing session JSONL files
 ```
 
-Current coverage:
+Current coverage (unit):
 
-- entry text extraction and non-content skips;
-- bilingual FTS search, AND→OR fallback, role filters;
-- exact read, neighbor window, truncation;
-- persistence across reopen;
-- current-session tool registration and incremental indexing;
-- per-session isolation;
-- compaction evidence index (manual + automatic);
-- large tool result offload, descriptor/artifact verification, artifact FTS, line match;
-- mixed entry/artifact result quota;
-- `recall-offload` dry-run/apply/positions/flags/help/menu/completions;
-- artifact FTS rebuild after SQLite deletion;
-- config loading/env precedence/invalid fallback.
+- entry text extraction skips thinking/system/label/non-content entries;
+- text chunker respects line, giant-line, UTF-8, and size boundaries;
+- zstd/raw codec roundtrip, streaming file chunker with CRLF/CJK, and Node >= 22.19 runtime check;
+- streaming 107MB spill capture with bounded memory and full-text search/read;
+- event index: Chinese/English/role search, neighbor reads, truncation;
+- content capture:
+  - spill file streamed losslessly and temp file deletion does not lose content;
+  - small plain results create no records; duplicate structuredContent skipped; distinct structured kept;
+  - duplicate chunks stored as references and preserved through DB rebuild;
+  - permissions 0700/0600 verified on non-Windows;
+  - pending-chunk scan fallback works before background indexing;
+  - FTS search after `indexPending`;
+  - cursor continuation reconstructs large records;
+  - image binary and structuredContent preserved/returned;
+  - short (<3 char) query fallback;
+- rebuild records/chunks/index from segment packs after deleting `index.sqlite`;
+- extension wiring: `recall` schema/scope, incremental event sync, tool_result spill hook capture,
+  background indexing timer completion, cursor get;
+- session isolation: separate storage dirs, no cross-session visibility;
+- compaction evidence index: hidden span pointer, recent user message, dedup, retrieval after
+  compaction;
+- `/recall-offload`: dry-run/apply/context_edit descriptors/completions;
+- fork copies content segments and rebuilds searchable/readable records;
+- content chunk eval (`bun run eval:content`): 24/24 hit@1/hit@5 + short query fallback;
+- config precedence, zero disable, malformed fallback.
 
-`eval` is read-only and model-free: it indexes a session into a temp SQLite DB, samples entries hidden by the latest compaction, and reports keyword hit@1/hit@5 and snippet-vs-source reduction.
+E2E coverage:
 
-## Isolated live validation
+- manual compaction appends one `pi-recall-compaction-index` and keeps raw entries searchable;
+- threshold auto-compaction injects the evidence index before the next assistant request.
 
-Use temp dirs to avoid touching real sessions/config:
+## Benchmark notes
 
-```sh
-EVAL=$(mktemp -d /tmp/pi-recall-verify.XXXXXX)
-mkdir -p "$EVAL/work/.pi" "$EVAL/sessions" "$EVAL/recall"
-cat > "$EVAL/work/.pi/settings.json" <<'JSON'
-{ "compaction": { "enabled": true, "keepRecentTokens": 200 } }
-JSON
-cat > "$EVAL/recall.json" <<'JSON'
-{ "offloadThresholdChars": 8000, "offloadKeepRecent": 4 }
-JSON
+Measured on local Node v26.15.1 / Bun 1.5.0:
 
-cd "$EVAL/work"
-PI_RECALL_DIR="$EVAL/recall" PI_RECALL_CONFIG="$EVAL/recall.json" \
-pi --session-dir "$EVAL/sessions"
-```
+- Node v22.15+ provides built-in `node:zlib` zstd; `package.json` requires `>=22.19.0`;
+- zstd-3 on ~1.9MB real artifact corpus: ~6ms, ratio ~0.236, decompress ~2ms;
+- zstd-3 on 10MB synthetic log: ~26ms, ratio ~0.180;
+- 107MB spill streaming benchmark: insert ~2.7s, RSS delta ~31MB, pending scan 86ms, background FTS index ~2.9s, FTS query 1ms, segment 2.4MB (repetitive), index DB 132.5MB (~1.7k chunks);
+- 10MB synthetic text chunked at 64KB (161 chunks):
+  - contentless trigram FTS build ~482ms;
+  - packs ~1.8MB compressed;
+  - SQLite index ~22.5MB (trigram index ~2.2x raw text);
+  - search ~0.4–6ms; chunk read/decompress ~4ms;
+- short query scan over 10MB packed chunks ~19ms;
+- existing event keyword eval: hit@5 roughly 68–100%, hit@1 24–76%; ranking remains the main
+  retrieval quality limit.
 
-Then `/name recall-verify`.
+## Not covered yet
 
-### Scenarios
-
-1. **Basic recall**
-   - Seed `VERIFY_ALPHA` / `VERIFY_BETA` facts.
-   - `recall({ action: "search", query: "VERIFY_ALPHA", limit: 3 })` then `recall({ action: "get", entry_id })`.
-   - Confirm entry pointers, exact text, no current-call echo.
-
-2. **Short Chinese query**
-   - Search `"灯塔"`.
-   - Confirm relevant entries return and current call does not self-index.
-
-3. **Automatic artifact offload**
-   - Run a bash command printing 401 lines with `VERIFY_ARTIFACT_MARKER token=K9-771-QUARTZ` at line 200.
-   - Confirm result is `<artifact ...>` descriptor, artifact file exists, full text has 401 lines.
-   - `recall({ action: "search", query: "VERIFY_ARTIFACT_MARKER", limit: 10 })` returns artifact hit with `line=200`.
-   - `read(path, offset=197, limit=7)` returns exact line 200 text.
-
-4. **Explicit old-context offload**
-   - Generate old >8000-char outputs.
-   - `/recall-offload` dry-run; `/recall-offload 8000 4 apply`.
-   - Confirm JSONL gains `context_edit` entries, raw entries unchanged, artifact FTS hit, next request has one cache rebuild.
-   - Re-run dry-run: selected entries should disappear.
-
-5. **Menu/config**
-   - `/recall-offload menu`: custom inputs show defaults and `leave blank to use default`; cancel leaves no edits.
-   - Edit config, `/reload`, verify new defaults.
-   - Env `PI_RECALL_OFFLOAD_CHARS` overrides file threshold.
-
-6. **Compaction**
-   - `/compact` with small `keepRecentTokens`.
-   - Confirm `compaction` + `pi-recall-compaction-index` entries, hidden entry pointers, and recovery through `recall` search/get.
-   - Confirm no duplicate index.
-
-7. **Isolation**
-   - New session cannot find `VERIFY_ALPHA`.
-   - Confirm separate SQLite files.
-
-8. **Rebuild**
-   - Close temp session, move/delete `<session-id>.sqlite*`, reopen.
-   - Confirm events and artifacts rebuild from JSONL/descriptor files; artifact search works; missing artifact files are skipped.
-
-## Acceptance criteria
-
-- All automated checks pass.
-- Offloaded content is byte-identical to artifact files; original JSONL entries unchanged.
-- Context token usage drops after apply; one cache rebuild only.
-- Compaction evidence index present and deduplicated.
-- No cross-session results.
-- Config precedence and reload behavior correct.
-- Rebuild works from JSONL + artifacts alone.
+- chunk-level retrieval eval against real session queries (aggregation/ranking; synthetic smoke eval now covers basic chunk search);
+- Windows/macOS CI matrix for Node zstd, `node:sqlite` WAL, permissions, and segment reads;
+- automatic session deletion/GC and `/export` inclusion.

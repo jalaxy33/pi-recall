@@ -1,134 +1,132 @@
 # pi-recall
 
-Per-session, local, searchable history for Pi's retrieval-based context. Keeps pi's compaction
-summary, offloads large tool output verbatim to local artifact files, and gives the model
-a `recall` tool (`action=search` / `action=get`) to recover exact details on demand. Does not share memory
-across sessions.
+Per-session, lossless local memory for Pi. It keeps the full session history and captured tool
+outputs searchable while letting the model work from a smaller context and recover exact details on
+demand. Raw session JSONL is never rewritten.
 
-## Highlights
+## Features
 
-- **Compaction without losing the plot** — pi's summary stays untouched, while a pointer-rich
-  `recall-compaction-index` and exact entry lookup keep omitted details recoverable.
-- **Lossless tool-output offload** — top-level tool results over 8,000 chars move verbatim to
-  local artifacts; only a compact descriptor stays in context, with full text searchable and
-  readable by line. `/recall-offload` can shrink existing large tool results the same way.
-- **Disposable, rebuildable index** — per-session SQLite/FTS data rebuilds from session JSONL plus
-  artifact files, including artifact FTS from descriptors.
-- **Session-isolated and cache-friendly** — no cross-session index or automatic memory mixing;
-  no per-turn context rewriting, only entry offload or explicit checkpoints.
-- **Terminal workflow** — `/recall-offload help|menu`, positional or short flags, argument tab
-  completion, config file with env/CLI overrides.
+- **Lossless content store** — tool outputs, spill files, images, and structured results are chunked,
+  compressed with zstd, and stored in append-only session segments.
+- **Agent-first retrieval** — a single `recall` tool searches entries and content records, then reads
+  exact text or images by `entry_id`, `record_id`, `chunk_id`, or continuation `cursor`.
+- **Compaction evidence index** — clean compaction appends a small index of hidden entries; the
+  default Pi summary stays untouched.
+- **Tool-result offload** — oversized results are replaced in context with descriptors while their
+  full content stays searchable. `/recall-offload` applies the same operation explicitly to old
+  results (dry-run, apply, menu, flags, completions).
+- **Per-session isolation** — every session has its own `index.sqlite` and content segments; no
+  cross-session indexing or global memory.
+- **Rebuildable index** — deleting `index.sqlite` rebuilds record metadata and FTS from segments and
+  re-indexes events from the session history.
+- **Explicit prompt** — `/recall <query>` expands a prompt that forces history search and exact read.
+- **Runtime requirement** — Node.js >= 22.19.0 with built-in `node:sqlite` and zstd.
 
 ## Install
 
-From npm:
-
-```bash
+```sh
 pi install npm:@jalaxy33/pi-recall
 ```
 
-From GitHub:
+From Git:
 
-```bash
+```sh
 pi install git:github.com/jalaxy33/pi-recall
 ```
 
-Requires Pi and Node.js 22.19 or newer. Then run `/reload`, or start a new session.
+After installing, run `/reload` or start a new session. Verify the `recall` tool exists.
 
 ## Tools
 
 ```js
 recall({ action: "search", query: "TS2322", role: "toolResult", limit: 5, max_chars: 600 })
-recall({ action: "search", query: "RECALL_EVIDENCE_7319", limit: 10 })
+recall({ action: "search", query: "spill marker", kind: "spill", tool: "bash", limit: 10 })
 recall({ action: "get", entry_id: "70ba1229", before: 1, after: 1, max_chars: 4000 })
+recall({ action: "get", record_id: "rec_0123456789abcdef", max_chars: 8000 })
+recall({ action: "get", cursor: "eyJyIjoi..." })
 ```
 
-- `recall({ action: "search", query, role?, limit?, max_chars? })` searches the current session's
-  indexed entries and offloaded artifacts. Returns `entry_id` snippets, or artifact id/path/match
-  line. When both match, both get result slots.
-- `recall({ action: "get", entry_id, before?, after?, max_chars? })` reads exact indexed entry text,
-  optionally with up to 5 neighboring entries; truncation reports remaining characters.
-- For an artifact hit, use the built-in `read` tool with the returned `path`, `offset`, `limit`.
-- Ordinary turns are unchanged: indexing runs at `session_start`, `turn_end`, `session_compact`,
-  and `session_tree`, never inside a search call.
+- `action=search` searches current-session entries and captured content chunks. Results return
+  `entry_id` snippets or record/chunk hits with `cursor`, line info, and source metadata.
+- `action=get` reads an exact entry by `entry_id` (with up to 5 neighbors), or reads captured content
+  by `record_id`, `chunk_id`, or `cursor`. Truncated reads return `next_cursor` for continuation.
+- Image records return image content blocks; structured results are stored and searchable as JSON.
+- The tool is strictly session-scoped: there is no `session_id` parameter.
 
 ## Commands
 
 | Command | Action |
-| --- | --- |
+|---|---|
 | `/recall <query>` | explicit prompt to search history with `recall` |
 | `/recall-offload` | dry-run with configured defaults |
 | `/recall-offload 12000 2` | dry-run with threshold 12000, keepRecent 2 |
 | `/recall-offload 12000 2 apply` | apply that offload |
 | `/recall-offload apply` | apply with configured defaults |
-| `/recall-offload menu` | interactive UI menu (custom values show defaults; blank uses default) |
+| `/recall-offload menu` | interactive UI menu |
 | `/recall-offload help` | usage and examples |
 
-`[threshold] [keepRecent] [apply|dry]` is positional; flags `-t/--threshold`, `-k/--keep-recent`,
-`-a/--apply`, `-h/--help` also work. Tab completion suggests commands, thresholds, keepRecent
-values, and flags.
+## Compaction
 
-Dry-run never changes context. Apply writes old full outputs to local artifacts, indexes them for
-recall action=search, and appends `context_edit` pointers. Raw session JSONL is unchanged. The next
-request rebuilds its prompt prefix once; the smaller prefix is cached normally afterwards.
+On `session_compact`, pi-recall appends a `pi-recall-compaction-index` custom message containing the
+hidden entry range, recent user messages, and a reminder to use `recall` for exact source text. The
+default compaction summary is unchanged.
+
+## Storage
+
+```text
+~/.pi/agent/recall/sessions/<session>/
+  index.sqlite                 # events + record/chunk metadata + contentless FTS
+  content/segments/*.pack      # immutable append-only zstd/raw chunk segments
+```
+
+- `content/segments` holds canonical captured content (spills, tool results, images, structured JSON).
+- `index.sqlite` is rebuildable metadata and search indexes; raw session JSONL remains the event
+  source of truth.
+- Chunks are bounded (~64KB, newline/UTF-8-safe), zstd-compressed when smaller, otherwise `raw`.
+- Existing local cache directories from older pi-recall versions can be removed.
 
 ## Configuration
 
-Config file: `~/.pi/agent/recall.json` (`PI_RECALL_CONFIG` overrides path). Read when the extension
-loads; edit and run `/reload`.
-
-```json
-{
-  "offloadThresholdChars": 8000,
-  "offloadKeepRecent": 4
-}
-```
+Config path: `~/.pi/agent/recall.json` (`PI_RECALL_CONFIG` overrides). Read when the extension loads;
+edit then run `/reload`. Optional editor validation schema:
+`schema/recall.schema.json` (add `"$schema": "https://raw.githubusercontent.com/jalaxy33/pi-recall/main/schema/recall.schema.json"`).
 
 | Key | Default | Meaning |
-| --- | --- | --- |
-| `offloadThresholdChars` | `8000` | live tool-result offload threshold in chars; `0` disables live offload |
+|---|---|---|
+| `offloadThresholdChars` | `4000` | replace tool results larger than this in model context; `0` disables replacement (capture still records spills/images/structured content) |
 | `offloadKeepRecent` | `4` | default `--keep-recent` for `/recall-offload` |
 
-Environment variables:
+Precedence for offload threshold: command arguments > `PI_RECALL_OFFLOAD_CHARS` > config file > defaults.
+
+Environment:
 
 | Variable | Meaning |
-| --- | --- |
-| `PI_RECALL_CONFIG` | config file path |
-| `PI_RECALL_DIR` | storage base directory (default `~/.pi/agent/recall/sessions`) |
-| `PI_RECALL_OFFLOAD_CHARS` | overrides `offloadThresholdChars` |
+|---|---|
+| `PI_RECALL_DIR` | override storage base directory (default `~/.pi/agent/recall/sessions`) |
+| `PI_RECALL_CONFIG` | override config file path |
+| `PI_RECALL_OFFLOAD_CHARS` | override offload threshold |
 
-Precedence: command-line arguments > `PI_RECALL_OFFLOAD_CHARS` > config file > defaults.
+## Behavior notes
 
-## Security and limits
+- Indexing events runs at `session_start`, `turn_end`, `session_compact`, and `session_tree`; never
+  inside a retrieval tool call.
+- Content chunk FTS indexing runs in a background batch queue; unindexed chunks are scanned as a
+  fallback so searches do not miss pending content.
+- `/recall-offload --apply` changes the context prefix once per apply (one prompt-cache rebuild).
+- Forked/cloned sessions copy the previous session's content segments when available.
+- Captured image/structured content is returned by `recall action=get`.
 
-- Session text and full tool outputs are stored locally in SQLite and artifact files under
-  `~/.pi/agent/recall/`; they may contain secrets and inherit normal filesystem permissions.
-  Tools are session-scoped and never query another session.
-- Offloaded content needs an extra retrieval/read round trip; descriptors cost ~650 tokens each.
-- `/recall-offload --apply` causes one prompt-cache miss; repeated small applies are wasteful.
-- Artifacts are not copied on fork/clone, garbage-collected on session deletion, or included in
-  export/share.
-- Keyword search does not cover semantic paraphrases; short Chinese queries (<3 chars) fall back to
-  LIKE without BM25 ranking.
-- Retrieval depends on the model choosing to call `recall`.
+## Limits
 
-## More
+- Keyword retrieval only; no vector search. Short (<3 char) queries fall back to chunk scanning.
+- Retrieval depends on the model choosing to call `recall`; `/recall <query>` forces it.
+- Session deletion should remove the session's pi-recall directory; no automatic cross-session GC.
+- `/export` does not include pi-recall content segments.
 
-- [Usage](docs/usage.md)
+## Docs
+
 - [Architecture](docs/architecture.md)
-- [Storage and recovery](docs/storage.md)
+- [Storage](docs/storage.md)
+- [Usage](docs/usage.md)
 - [Validation](docs/validation.md)
-
-## Development
-
-```bash
-bun install
-bun run test
-bun run test:e2e
-bun run typecheck
-bun run eval
-```
-
-## License
-
-MIT
+- [License](LICENSE)
