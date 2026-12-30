@@ -32,6 +32,7 @@ import {
   type EventRow,
 } from "../src/store.ts";
 import { entryToText } from "../src/text.ts";
+import { planWindowTrim } from "../src/window.ts";
 
 const root = mkdtempSync(join(tmpdir(), "pi-recall-test-"));
 process.env.PI_RECALL_CONFIG = join(root, "config.json");
@@ -684,6 +685,14 @@ await check("extension indexes session, serves recall actions and captures spill
   });
   void patch;
   rmSync(spillPath, { force: true });
+  const recallPatch = await emit("tool_result", {
+    toolName: "recall",
+    toolCallId: "tc-recall-self",
+    input: { action: "get", record_id: "rec_x" },
+    content: [{ type: "text", text: "RECALL_SELF_OUTPUT ".repeat(500) }],
+    isError: false,
+  });
+  assert(recallPatch === undefined, "recall tool results must not be offloaded");
   const spillSearch = await search.execute(
     "call-4",
     { action: "search", query: "HOOK_SPILL_MARKER_3319" },
@@ -833,7 +842,7 @@ await check("appends a compaction evidence index with entry pointers", async () 
   return "one index message with c1 pointer; duplicate suppressed";
 });
 
-await check("recall-offload dry-run and apply old large tool results", async () => {
+await check("checkpoint trims old turns and offloads large tool results", async () => {
   const extDir = join(root, "offload-old-index");
   process.env.PI_RECALL_DIR = extDir;
   process.env.PI_RECALL_OFFLOAD_CHARS = "0";
@@ -844,28 +853,73 @@ await check("recall-offload dry-run and apply old large tool results", async () 
   assert(typeof completions === "function", "completions missing");
   const startValues = completions("").map((item: any) => item.value);
   assert(startValues.includes("help") && startValues.includes("menu") && startValues.includes("apply"), "start completions missing");
+  assert(!startValues.includes("4000") && !startValues.includes("8000"), "threshold examples should not be suggested");
+  assert(completions("-k ") === null, "keep-turns values should not be listed");
 
-  const makeProjected = (id: string, toolCallId: string, text: string) => {
-    const message = {
-      role: "toolResult",
-      toolCallId,
-      toolName: "bash",
-      content: [{ type: "text", text }],
-      isError: false,
-      timestamp: 1,
-    };
-    return {
-      sourceEntry: { type: "message", id, parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message },
-      messages: [message],
-    };
-  };
+  const makeEntry = (id: string, message: any) => ({
+    sourceEntry: {
+      type: "message",
+      id,
+      parentId: null,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      message,
+    },
+    messages: [message],
+  });
   const big1 = `old one ${"A".repeat(1500)} ART_OLD_ONE`;
   const big2 = `old two ${"B".repeat(1500)} ART_OLD_TWO`;
   const big3 = `recent ${"C".repeat(1500)} ART_OLD_RECENT`;
   const projectionEntries = [
-    makeProjected("e-old-1", "tc1", big1),
-    makeProjected("e-old-2", "tc2", big2),
-    makeProjected("e-recent", "tc3", big3),
+    makeEntry("u0", { role: "user", content: "task", timestamp: 0 }),
+    makeEntry("a1", {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "old private thought" },
+        { type: "text", text: "old visible text" },
+        { type: "toolCall", id: "tc1", name: "bash", arguments: { command: "one" } },
+      ],
+      timestamp: 1,
+    }),
+    makeEntry("e-old-1", {
+      role: "toolResult",
+      toolCallId: "tc1",
+      toolName: "bash",
+      content: [{ type: "text", text: big1 }],
+      isError: false,
+      timestamp: 2,
+    }),
+    makeEntry("a2", {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "old private thought 2" },
+        { type: "toolCall", id: "tc2", name: "bash", arguments: { command: "two" } },
+      ],
+      timestamp: 3,
+    }),
+    makeEntry("e-old-2", {
+      role: "toolResult",
+      toolCallId: "tc2",
+      toolName: "bash",
+      content: [{ type: "text", text: big2 }],
+      isError: false,
+      timestamp: 4,
+    }),
+    makeEntry("a3", {
+      role: "assistant",
+      content: [
+        { type: "text", text: "recent visible text" },
+        { type: "toolCall", id: "tc3", name: "bash", arguments: { command: "three" } },
+      ],
+      timestamp: 5,
+    }),
+    makeEntry("e-recent", {
+      role: "toolResult",
+      toolCallId: "tc3",
+      toolName: "bash",
+      content: [{ type: "text", text: big3 }],
+      isError: false,
+      timestamp: 6,
+    }),
   ];
   const ctxEntries = projectionEntries.map((item) => item.sourceEntry);
   const edits: Array<{ targetId: string; replacement: any }> = [];
@@ -890,11 +944,21 @@ await check("recall-offload dry-run and apply old large tool results", async () 
   expectIncludes(notifications.at(-1) ?? "", "Usage:", "command help");
   await command.handler("1000 1", ctx);
   assert(edits.length === 0, "dry-run must not append context edits");
-  expectIncludes(notifications.at(-1) ?? "", "would offload 2", "dry-run summary");
+  expectIncludes(notifications.at(-1) ?? "", "would offload 3", "dry-run offload summary");
+  expectIncludes(notifications.at(-1) ?? "", "would trim 2 old assistant turn(s)", "dry-run trim summary");
   await command.handler("1000 1 apply", ctx);
-  assert((edits as any[]).length === 2, `expected 2 context edits, got ${(edits as any[]).length}`);
-  expectIncludes(edits[0].replacement.content[0].text, "<recall-record ", "offload descriptor");
-  expectIncludes(edits[0].replacement.content[0].text, 'tool="bash"', "descriptor tool");
+  const byTarget = new Map((edits as any[]).map((edit) => [edit.targetId, edit.replacement]));
+  assert(byTarget.has("a1") && byTarget.has("a2"), "old assistants were not edited");
+  assert(byTarget.get("e-old-1") === null && byTarget.get("e-old-2") === null, "old tool results were not hidden");
+  assert(byTarget.has("e-recent"), "recent large tool result should get descriptor");
+  assert(!byTarget.has("a3"), "recent assistant turn should stay complete");
+  const a1Content = byTarget.get("a1").content;
+  assert(a1Content.some((b: any) => b.type === "text" && b.text === "old visible text"), "assistant text lost");
+  assert(a1Content.some((b: any) => b.type === "text" && b.text.includes("Previous tool calls/outputs omitted")), "trim marker missing");
+  assert(!a1Content.some((b: any) => b.type === "thinking" || b.type === "toolCall"), "old thinking/toolCall remains");
+  const a2Content = byTarget.get("a2").content;
+  assert(a2Content.length === 1 && a2Content[0].text.includes("Previous tool calls/outputs omitted"), "assistant-only tool turn should keep marker");
+  expectIncludes(byTarget.get("e-recent").content[0].text, "<recall-record ", "recent descriptor missing");
 
   const search = tools.get("recall");
   const found = await search.execute("cmd-search", { action: "search", query: "ART_OLD_ONE" }, undefined, undefined, ctx);
@@ -903,7 +967,7 @@ await check("recall-offload dry-run and apply old large tool results", async () 
   assert(found.details.records.length >= 1, "old content not indexed");
   for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
   delete process.env.PI_RECALL_OFFLOAD_CHARS;
-  return "dry-run reported 2; apply captured records and indexed old content";
+  return "checkpoint offloaded 3 large results, trimmed 2 old turns, hid 2 tool results";
 });
 
 await check("fork copies content segments from the previous session", async () => {
@@ -1250,23 +1314,129 @@ await check("stale raw JSONL invalidates lazy index and rebuilds from raw", asyn
   return "raw size/mtime change invalidates lazy index, falls back raw, rebuilds indexed copy";
 });
 
+await check("planWindowTrim preserves text and recent turns", async () => {
+  const entry = (id: string, message: any) => ({
+    sourceEntry: { type: "message", id, parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message },
+    messages: [message],
+  });
+  const projection = [
+    entry("u0", { role: "user", content: "task" }),
+    entry("a1", {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "hidden" },
+        { type: "text", text: "keep me" },
+        { type: "toolCall", id: "t1", name: "bash", arguments: {} },
+      ],
+    }),
+    entry("r1", { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "out1" }] }),
+    entry("a2", { role: "assistant", content: [{ type: "text", text: "recent" }, { type: "toolCall", id: "t2", name: "bash", arguments: {} }] }),
+    entry("r2", { role: "toolResult", toolCallId: "t2", toolName: "bash", content: [{ type: "text", text: "out2" }] }),
+  ];
+  const plan = planWindowTrim(projection as any, 1);
+  assert(plan.assistantEdits === 1 && plan.hiddenToolResults === 1, "window trim counts wrong");
+  const ids = new Map(plan.edits.map((e) => [e.targetId, e.replacement]));
+  assert(ids.has("a1") && ids.has("r1") && !ids.has("a2") && !ids.has("r2"), "window trim targets wrong");
+  assert(ids.get("r1") === null, "old tool result not hidden");
+  const content = (ids.get("a1") as any).content;
+  assert(content.some((b: any) => b.type === "text" && b.text === "keep me"), "text lost");
+  assert(!content.some((b: any) => b.type === "thinking" || b.type === "toolCall"), "thinking/toolCall retained");
+  const disabled = planWindowTrim(projection as any, 0);
+  assert(disabled.edits.length === 0, "keepRecentTurns=0 should disable trimming");
+  const alreadyHidden = projection.map((item) =>
+    item.sourceEntry.id === "r1" ? { ...item, messages: [] } : item,
+  );
+  const second = planWindowTrim(alreadyHidden as any, 1);
+  assert(second.hiddenToolResults === 0 && !second.edits.some((e) => e.targetId === "r1"), "already hidden tool result edited again");
+  return "text preserved; old thinking/toolCalls/toolResults trimmed; recent untouched; hidden tool results not re-edited";
+});
+
+await check("high-water auto trim fires once and rearms below threshold", async () => {
+  const previousConfig = process.env.PI_RECALL_CONFIG;
+  const configPath = join(root, "window-auto-config.json");
+  writeFileSync(configPath, JSON.stringify({ keepRecentTurns: 1, offloadThresholdChars: 4000, autoTrimRatio: 0.6 }));
+  process.env.PI_RECALL_CONFIG = configPath;
+  process.env.PI_RECALL_DIR = join(root, "window-auto-recall");
+  const { handlers } = createHarness();
+  const entry = (id: string, message: any) => ({
+    sourceEntry: { type: "message", id, parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message },
+    messages: [message],
+  });
+  const projection = [
+    entry("wa1", { role: "assistant", content: [{ type: "thinking", thinking: "old" }, { type: "toolCall", id: "wt1", name: "bash", arguments: {} }] }),
+    entry("wr1", { role: "toolResult", toolCallId: "wt1", toolName: "bash", content: [{ type: "text", text: "old out" }] }),
+    entry("wa2", { role: "assistant", content: [{ type: "text", text: "recent" }] }),
+  ];
+  const ctxEntries = projection.map((p) => p.sourceEntry);
+  const edits: Array<{ targetId: string; replacement: any }> = [];
+  const notifications: string[] = [];
+  let usage = { tokens: 90, contextWindow: 100 };
+  const ctx: any = {
+    sessionManager: {
+      getSessionId: () => "sess-window-auto",
+      getEntries: () => ctxEntries,
+      getBranch: () => ctxEntries,
+      getSessionFile: () => "/tmp/sess-window-auto.jsonl",
+      buildSessionProjection: () => ({ entries: projection }),
+      appendContextEdit: (targetId: string, replacement: any) => {
+        edits.push({ targetId, replacement });
+        return `edit-${edits.length}`;
+      },
+    },
+    getContextUsage: () => usage,
+    ui: { notify: (message: string) => notifications.push(message) },
+  };
+  for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
+  usage = { tokens: 55, contextWindow: 100 };
+  for (const handler of handlers.get("turn_end") ?? []) await handler({}, ctx);
+  assert(edits.length === 0, "trim ran below high-water");
+  expectIncludes(notifications.at(-1) ?? "", "auto checkpoint will run at 60% (warning threshold 54%)", "pre-warning notification");
+  const warnCount = notifications.length;
+  for (const handler of handlers.get("turn_end") ?? []) await handler({}, ctx);
+  assert(notifications.length === warnCount, "pre-warning should fire once per crossing");
+  usage = { tokens: 90, contextWindow: 100 };
+  for (const handler of handlers.get("turn_end") ?? []) await handler({}, ctx);
+  assert((edits as any[]).length === 2, `expected 2 auto trim edits, got ${(edits as any[]).length}`);
+  expectIncludes(notifications.at(-1) ?? "", "trimmed 1 old turn", "high-water notification");
+  for (const handler of handlers.get("turn_end") ?? []) await handler({}, ctx);
+  assert((edits as any[]).length === 2, "auto trim fired again without rearming");
+  usage = { tokens: 10, contextWindow: 100 };
+  for (const handler of handlers.get("turn_end") ?? []) await handler({}, ctx);
+  usage = { tokens: 90, contextWindow: 100 };
+  for (const handler of handlers.get("turn_end") ?? []) await handler({}, ctx);
+  assert((edits as any[]).length === 4, "auto trim did not rearm after dropping below high-water");
+  for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
+  process.env.PI_RECALL_CONFIG = previousConfig ?? "";
+  if (!previousConfig) delete process.env.PI_RECALL_CONFIG;
+  return "auto trim warned at 54%, fired at 60% high-water, stayed latched, rearmed after drop";
+});
+
 await check("loads persisted config and honors env override", async () => {
   const configPath = join(root, "config-test.json");
   process.env.PI_RECALL_CONFIG = configPath;
   delete process.env.PI_RECALL_OFFLOAD_CHARS;
-  writeFileSync(configPath, JSON.stringify({ $schema: "https://example.invalid/schema.json", offloadThresholdChars: 12000, offloadKeepRecent: 4, crossSessionScan: "raw" }));
+  writeFileSync(configPath, JSON.stringify({ $schema: "https://example.invalid/schema.json", offloadThresholdChars: 12000, keepRecentTurns: 6, autoTrimRatio: 0.75, crossSessionScan: "raw" }));
   const fromFile = loadRecallConfig();
-  assert(fromFile.offloadThresholdChars === 12000 && fromFile.offloadKeepRecent === 4, "file config load failed");
+  assert(fromFile.offloadThresholdChars === 12000 && fromFile.keepRecentTurns === 6 && fromFile.autoTrimRatio === 0.75, "file config load failed");
   assert(fromFile.crossSessionScan === "raw", "crossSessionScan not loaded from config");
   process.env.PI_RECALL_OFFLOAD_CHARS = "16000";
   assert(loadRecallConfig().offloadThresholdChars === 16000, "env override failed");
   delete process.env.PI_RECALL_OFFLOAD_CHARS;
-  writeFileSync(configPath, JSON.stringify({ offloadThresholdChars: 0, offloadKeepRecent: -1 }));
+  writeFileSync(configPath, JSON.stringify({ offloadThresholdChars: 0, keepRecentTurns: -1, autoTrimRatio: 0 }));
   const disabled = loadRecallConfig();
-  assert(disabled.offloadThresholdChars === 0 && disabled.offloadKeepRecent === 4, "disable/fallback failed");
+  assert(disabled.offloadThresholdChars === 0 && disabled.keepRecentTurns === 8 && disabled.autoTrimRatio === 0, "disable/fallback failed");
+  writeFileSync(configPath, JSON.stringify({ autoTrimRatio: 1.5 }));
+  assert(loadRecallConfig().autoTrimRatio === 0.6, "autoTrimRatio >1 should fall back");
+  writeFileSync(configPath, JSON.stringify({ autoTrimRatio: -0.1 }));
+  assert(loadRecallConfig().autoTrimRatio === 0.6, "autoTrimRatio <0 should fall back");
+  process.env.PI_RECALL_AUTO_TRIM_RATIO = "0.4";
+  assert(loadRecallConfig().autoTrimRatio === 0.4, "autoTrimRatio env override failed");
+  delete process.env.PI_RECALL_AUTO_TRIM_RATIO;
   writeFileSync(configPath, "{not json");
   const malformedConfig = loadRecallConfig();
   assert(malformedConfig.offloadThresholdChars === 4000, "malformed fallback failed");
+  assert(malformedConfig.keepRecentTurns === 8, "keepRecentTurns default fallback failed");
+  assert(malformedConfig.autoTrimRatio === 0.6, "autoTrimRatio default fallback failed");
   assert(malformedConfig.crossSessionScan === "lazy", "crossSessionScan default fallback failed");
   return "file config, env override, zero disable, malformed fallback verified";
 });

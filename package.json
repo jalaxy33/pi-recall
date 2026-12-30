@@ -1,6 +1,6 @@
 {
   "name": "@jalaxy33/pi-recall",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Per-session lossless agent memory: chunked content store, retrieval tools, and compaction pointers for Pi",
   "license": "MIT",
   "type": "module",

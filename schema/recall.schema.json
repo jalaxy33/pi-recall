@@ -16,15 +16,25 @@
       "default": 4000,
       "description": "Replace tool results larger than this many characters in the model context with a descriptor; 0 disables context replacement but still captures spills, images, and structured content."
     },
-    "offloadKeepRecent": {
+    "keepRecentTurns": {
       "type": "integer",
       "minimum": 0,
-      "default": 4,
-      "description": "Default number of recent eligible large tool results kept by /recall-offload."
+      "default": 8,
+      "description": "Number of most recent assistant-tool turns kept complete at checkpoints; older thinking/tool calls/tool results are collapsed to recall pointers. 0 disables window trimming."
+    },
+    "autoTrimRatio": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.6,
+      "description": "Auto checkpoint high-water as a fraction of model contextWindow (0-1); 0 disables automatic trimming; warns at 90% of this ratio."
     },
     "crossSessionScan": {
       "type": "string",
-      "enum": ["raw", "lazy"],
+      "enum": [
+        "raw",
+        "lazy"
+      ],
       "default": "lazy",
       "description": "How recall scope=all handles sessions without a fresh recall index: raw scans JSONL only; lazy scans JSONL and builds per-session derived event indexes in the background. No global index is created."
     }

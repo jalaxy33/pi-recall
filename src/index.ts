@@ -19,6 +19,7 @@ import { buildCompactionEvidence } from "./compaction-index.ts";
 import { loadRecallConfig } from "./config.ts";
 import { assertNodeRuntime } from "./content.ts";
 import { selectOldToolResults } from "./offload-old.ts";
+import { planWindowTrim, type WindowTrimPlan } from "./window.ts";
 import {
   countRawSession,
   discoverRawSessions,
@@ -57,7 +58,7 @@ function previousSessionId(sessionFile: string | undefined): string | undefined 
 
 interface OffloadDefaults {
   thresholdChars: number;
-  keepRecent: number;
+  keepRecentTurns: number;
 }
 
 function parseOffloadArgs(
@@ -66,13 +67,13 @@ function parseOffloadArgs(
 ): {
   apply: boolean;
   thresholdChars: number;
-  keepRecent: number;
+  keepRecentTurns: number;
   help: boolean;
 } {
   let apply = false;
   let help = false;
   let thresholdChars = defaults.thresholdChars;
-  let keepRecent = defaults.keepRecent;
+  let keepRecentTurns = defaults.keepRecentTurns;
   let positional = 0;
   let rawArgs = args.trim();
   for (const prefix of ["/recall-offload", "recall-offload"]) {
@@ -93,7 +94,7 @@ function parseOffloadArgs(
       help = true;
     } else if (token === "--apply" || token === "-a" || token === "apply") {
       apply = true;
-    } else if (token === "--threshold" || token === "-t" || token === "--keep-recent" || token === "-k") {
+    } else if (token === "--threshold" || token === "-t" || token === "--keep-turns" || token === "-k") {
       const value = tokens[++i];
       if (value === undefined) throw new Error(`Missing value for ${token}`);
       const parsed = parseNumber(token, value);
@@ -101,16 +102,16 @@ function parseOffloadArgs(
         if (parsed <= 0) throw new Error(`Invalid ${token} value: ${value}`);
         thresholdChars = parsed;
       } else {
-        keepRecent = parsed;
+        keepRecentTurns = parsed;
       }
     } else if (token.startsWith("--threshold=") || token.startsWith("-t=")) {
       const value = token.slice(token.indexOf("=") + 1);
       const parsed = parseNumber(token, value);
       if (parsed <= 0) throw new Error(`Invalid ${token} value: ${value}`);
       thresholdChars = parsed;
-    } else if (token.startsWith("--keep-recent=") || token.startsWith("-k=")) {
+    } else if (token.startsWith("--keep-turns=") || token.startsWith("-k=")) {
       const value = token.slice(token.indexOf("=") + 1);
-      keepRecent = parseNumber(token, value);
+      keepRecentTurns = parseNumber(token, value);
     } else if (token === "dry" || token === "dry-run") {
       apply = false;
     } else {
@@ -122,26 +123,26 @@ function parseOffloadArgs(
         if (number <= 0) throw new Error(`Invalid threshold: ${token}`);
         thresholdChars = Math.floor(number);
       } else if (positional === 1) {
-        keepRecent = Math.floor(number);
+        keepRecentTurns = Math.floor(number);
       } else {
         throw new Error(`Unexpected positional value: ${token}`);
       }
       positional++;
     }
   }
-  return { apply, thresholdChars, keepRecent, help };
+  return { apply, thresholdChars, keepRecentTurns, help };
 }
 
 function offloadHelp(defaults: OffloadDefaults): string {
   return (
     `pi-recall /recall-offload\n` +
-    `Usage: /recall-offload [threshold] [keepRecent] [apply|dry]\n` +
-    `  threshold: chars (default ${defaults.thresholdChars}); keepRecent: count (default ${defaults.keepRecent})\n` +
-    `Options: -t/--threshold N, -k/--keep-recent N, -a/--apply, -h/--help\n` +
+    `Usage: /recall-offload [threshold] [keepTurns] [apply|dry]\n` +
+    `  threshold: chars (default ${defaults.thresholdChars}); keepTurns: recent complete turns (default ${defaults.keepRecentTurns})\n` +
+    `Options: -t/--threshold N, -k/--keep-turns N, -a/--apply, -h/--help\n` +
     `Examples:\n` +
     `  /recall-offload              dry-run with defaults\n` +
-    `  /recall-offload 12000 2      dry-run: threshold 12000, keep 2\n` +
-    `  /recall-offload 12000 2 apply\n` +
+    `  /recall-offload 12000 8      dry-run: threshold 12000, keep 8 turns\n` +
+    `  /recall-offload 12000 8 apply\n` +
     `  /recall-offload apply        apply with defaults\n` +
     `  /recall-offload menu         interactive menu`
   );
@@ -179,6 +180,8 @@ export default function recall(pi: ExtensionAPI) {
   const lazyQueue: RawSessionInfo[] = [];
   const lazyQueued = new Set<string>();
   let lazyTimer: ReturnType<typeof setTimeout> | undefined;
+  let autoTrimArmed = true;
+  let autoTrimWarned = false;
   let lastError = "";
 
   const getStore = (sessionId: string): RecallStore => {
@@ -245,6 +248,61 @@ export default function recall(pi: ExtensionAPI) {
     lazyQueue.push(target);
     if (!lazyTimer) lazyTimer = setTimeout(processLazyQueue, 0);
     return true;
+  };
+
+  const appendTrimEdits = (plan: WindowTrimPlan, ctx: ExtensionContext): boolean => {
+    if (plan.edits.length === 0) return false;
+    const manager = ctx.sessionManager as unknown as {
+      appendContextEdit?: (targetId: string, replacement: { content: any[] } | null) => string;
+    };
+    if (typeof manager.appendContextEdit !== "function") return false;
+    for (const edit of plan.edits) {
+      manager.appendContextEdit(edit.targetId, edit.replacement);
+    }
+    return true;
+  };
+
+  const formatRatioPercent = (ratio: number): string =>
+    `${Number((ratio * 100).toFixed(1))}%`;
+
+  const maybeAutoWindowTrim = (ctx: ExtensionContext): void => {
+    try {
+      if (config.keepRecentTurns <= 0 || config.autoTrimRatio <= 0) return;
+      const usage = ctx.getContextUsage?.();
+      if (!usage || usage.tokens === null || usage.tokens === undefined) return;
+      const contextWindow = usage.contextWindow > 0 ? usage.contextWindow : 120000;
+      const highWater = Math.floor(contextWindow * config.autoTrimRatio);
+      const warnRatio = config.autoTrimRatio * 0.9;
+      const warnWater = Math.floor(contextWindow * warnRatio);
+      const percent = Math.floor((usage.tokens / contextWindow) * 100);
+      if (usage.tokens < warnWater) autoTrimWarned = false;
+      if (usage.tokens < highWater) {
+        autoTrimArmed = true;
+        if (usage.tokens >= warnWater && !autoTrimWarned) {
+          autoTrimWarned = true;
+          ctx.ui?.notify(
+            `pi-recall: context at ${percent}%; auto checkpoint will run at ${formatRatioPercent(config.autoTrimRatio)} (warning threshold ${formatRatioPercent(warnRatio)}). Set autoTrimRatio to 0 to disable.`,
+            "info",
+          );
+        }
+        return;
+      }
+      if (!autoTrimArmed) return;
+      const projection = ctx.sessionManager.buildSessionProjection();
+      const plan = planWindowTrim(
+        projection.entries as unknown as Array<{ sourceEntry: any; messages: any[] }>,
+        config.keepRecentTurns,
+      );
+      if (!appendTrimEdits(plan, ctx)) return;
+      autoTrimArmed = false;
+      autoTrimWarned = true;
+      ctx.ui?.notify(
+        `pi-recall: trimmed ${plan.trimmedTurns} old turn(s), hid ${plan.hiddenToolResults} tool result(s) at ${formatRatioPercent(config.autoTrimRatio)} high-water; next request rebuilds its prompt prefix once`,
+        "info",
+      );
+    } catch (error) {
+      notifyError(ctx, error);
+    }
   };
 
   const notifyError = (ctx: ExtensionContext, error: unknown) => {
@@ -397,6 +455,7 @@ export default function recall(pi: ExtensionAPI) {
 
   pi.on("session_start", async (event, ctx) => {
     try {
+      autoTrimArmed = true;
       copyForkContent(event, ctx);
       syncSession(ctx);
       const sessionId = ctx.sessionManager.getSessionId();
@@ -410,6 +469,7 @@ export default function recall(pi: ExtensionAPI) {
 
   pi.on("turn_end", async (_event, ctx) => {
     syncSession(ctx);
+    maybeAutoWindowTrim(ctx);
     scheduleIndexing(ctx);
   });
 
@@ -426,6 +486,8 @@ export default function recall(pi: ExtensionAPI) {
   pi.on("tool_result", async (event, ctx) => {
     // Offloading a nested call would change what a codemode script sees.
     if (event.parentToolCallId) return;
+    // recall output is already bounded by max_chars; don't offload it into another record.
+    if (event.toolName === "recall") return;
     try {
       const sessionId = ctx.sessionManager.getSessionId();
       const capture = await captureToolResult({
@@ -469,45 +531,71 @@ export default function recall(pi: ExtensionAPI) {
     storeSessionId = undefined;
   });
 
-  type OffloadOptions = { apply: boolean; thresholdChars: number; keepRecent: number };
+  type OffloadOptions = { apply: boolean; thresholdChars: number; keepRecentTurns: number };
   const offloadDefaults = () => ({
     thresholdChars: config.offloadThresholdChars > 0 ? config.offloadThresholdChars : 4000,
-    keepRecent: config.offloadKeepRecent,
+    keepRecentTurns: config.keepRecentTurns,
   });
-  const computeSelection = (ctx: ExtensionContext, options: OffloadOptions) => {
+  const computeCheckpoint = (ctx: ExtensionContext, options: OffloadOptions) => {
     const projection = ctx.sessionManager.buildSessionProjection();
-    return selectOldToolResults(projection.entries as any, {
+    const selection = selectOldToolResults(projection.entries as any, {
       thresholdChars: options.thresholdChars,
-      keepRecent: options.keepRecent,
+      keepRecent: 0,
     });
+    const trimPlan = planWindowTrim(
+      projection.entries as unknown as Array<{ sourceEntry: any; messages: any[] }>,
+      options.keepRecentTurns,
+    );
+    return { selection, trimPlan };
   };
-  type Selection = ReturnType<typeof selectOldToolResults>;
-  const nothingText = (selection: Selection, options: OffloadOptions) =>
-    `pi-recall: nothing to offload (eligible=${selection.eligibleCount}, kept recent=${selection.keptRecent}, threshold=${options.thresholdChars} chars)`;
-  const dryRunText = (selection: Selection, options: OffloadOptions) => {
+  type Checkpoint = ReturnType<typeof computeCheckpoint>;
+  const isEmptyCheckpoint = (checkpoint: Checkpoint) =>
+    checkpoint.selection.selected.length === 0 && checkpoint.trimPlan.edits.length === 0;
+  const nothingText = (checkpoint: Checkpoint, options: OffloadOptions) =>
+    `pi-recall: nothing to offload or trim (eligible=${checkpoint.selection.eligibleCount}, ` +
+    `threshold=${options.thresholdChars} chars, keepTurns=${options.keepRecentTurns})`;
+  const dryRunText = (checkpoint: Checkpoint, options: OffloadOptions) => {
+    const { selection, trimPlan } = checkpoint;
     const estimateTokens = Math.round(selection.selectedChars / 3.5);
     const preview = selection.selected
       .slice(0, 5)
       .map((item) => `${item.entryId}(${item.toolName},${item.rawText.length})`)
       .join(", ");
+    const parts: string[] = [];
+    if (selection.selected.length > 0) {
+      parts.push(
+        `would offload ${selection.selected.length} old tool result(s), ` +
+          `~${selection.selectedChars} chars (~${estimateTokens} tokens)`,
+      );
+    }
+    if (trimPlan.edits.length > 0) {
+      parts.push(
+        `would trim ${trimPlan.trimmedTurns} old assistant turn(s), hide ${trimPlan.hiddenToolResults} tool result(s)`,
+      );
+    }
     return (
-      `pi-recall dry-run: would offload ${selection.selected.length} old tool result(s), ` +
-      `~${selection.selectedChars} chars (~${estimateTokens} tokens); ` +
-      `eligible=${selection.eligibleCount}, kept recent=${selection.keptRecent}. ` +
-      `Entries: ${preview}${selection.selected.length > 5 ? ", ..." : ""}. ` +
-      `Run /recall-offload ${options.thresholdChars} ${options.keepRecent} apply to replace them, ` +
+      `pi-recall dry-run: ${parts.join("; ")}. ` +
+      `eligible=${selection.eligibleCount}, keepTurns=${options.keepRecentTurns}` +
+      (preview ? `. Entries: ${preview}${selection.selected.length > 5 ? ", ..." : ""}` : "") +
+      `. Run /recall-offload ${options.thresholdChars} ${options.keepRecentTurns} apply to replace them, ` +
       `or /recall-offload help for options.`
     );
   };
   const applySelection = async (
-    selection: Selection,
+    checkpoint: Checkpoint,
     options: OffloadOptions,
     ctx: ExtensionContext,
-  ): Promise<{ offloaded: number; savedChars: number }> => {
+  ): Promise<{
+    offloaded: number;
+    savedChars: number;
+    trimmedTurns: number;
+    hiddenToolResults: number;
+  }> => {
+    const { selection, trimPlan } = checkpoint;
     const sessionId = ctx.sessionManager.getSessionId();
     const store = getStore(sessionId);
     const manager = ctx.sessionManager as unknown as {
-      appendContextEdit?: (targetId: string, replacement: { content: any[] }) => string;
+      appendContextEdit?: (targetId: string, replacement: { content: any[] } | null) => string;
     };
     if (typeof manager.appendContextEdit !== "function") {
       throw new Error("sessionManager.appendContextEdit is unavailable");
@@ -525,21 +613,54 @@ export default function recall(pi: ExtensionAPI) {
       });
       if (!capture || !capture.replaceContent) continue;
       insertCapture(store, sessionId, item.toolCallId, item.toolName, capture);
-      manager.appendContextEdit(item.entryId, { content: capture.content as any[] });
-      const descriptorChars = capture.content.reduce(
-        (sum, block) => sum + (typeof block.text === "string" ? block.text.length : 0),
-        0,
-      );
+      const hiddenByTrim = trimPlan.hiddenToolResultIds.has(item.entryId);
+      if (!hiddenByTrim) {
+        manager.appendContextEdit(item.entryId, { content: capture.content as any[] });
+      }
+      const descriptorChars = hiddenByTrim
+        ? 0
+        : capture.content.reduce(
+            (sum, block) => sum + (typeof block.text === "string" ? block.text.length : 0),
+            0,
+          );
       savedChars += Math.max(0, item.rawText.length - descriptorChars);
       offloaded++;
     }
+    if (trimPlan.edits.length > 0) {
+      appendTrimEdits(trimPlan, ctx);
+      autoTrimArmed = false;
+    }
     scheduleIndexing(ctx);
-    return { offloaded, savedChars };
+    return {
+      offloaded,
+      savedChars,
+      trimmedTurns: trimPlan.trimmedTurns,
+      hiddenToolResults: trimPlan.hiddenToolResults,
+    };
   };
-  const appliedText = (result: { offloaded: number; savedChars: number }) =>
-    `pi-recall: offloaded ${result.offloaded} old tool result(s), moved ~${result.savedChars} chars ` +
-    `(~${Math.round(result.savedChars / 3.5)} tokens) out of the model context. ` +
-    `Next request will rebuild its prompt prefix once.`;
+  const appliedText = (result: {
+    offloaded: number;
+    savedChars: number;
+    trimmedTurns: number;
+    hiddenToolResults: number;
+  }) => {
+    const parts: string[] = [];
+    if (result.offloaded > 0) {
+      parts.push(
+        `offloaded ${result.offloaded} old tool result(s), moved ~${result.savedChars} chars ` +
+          `(~${Math.round(result.savedChars / 3.5)} tokens) out of context`,
+      );
+    }
+    if (result.trimmedTurns > 0 || result.hiddenToolResults > 0) {
+      parts.push(
+        `trimmed ${result.trimmedTurns} old assistant turn(s) and hid ${result.hiddenToolResults} tool result(s)`,
+      );
+    }
+    return (
+      `pi-recall: ${parts.length > 0 ? parts.join("; ") : "nothing changed"}. ` +
+      `Next request will rebuild its prompt prefix once.`
+    );
+  };
 
   const askNumber = async (
     ctx: ExtensionContext,
@@ -575,7 +696,7 @@ export default function recall(pi: ExtensionAPI) {
       "Help",
     ];
     const choice = await ctx.ui.select(
-      `pi-recall offload (threshold=${defaults.thresholdChars}, keepRecent=${defaults.keepRecent})`,
+      `pi-recall offload (threshold=${defaults.thresholdChars}, keepTurns=${defaults.keepRecentTurns})`,
       choices,
     );
     if (!choice) return;
@@ -586,37 +707,37 @@ export default function recall(pi: ExtensionAPI) {
     const options: OffloadOptions = {
       apply: choice.startsWith("Apply"),
       thresholdChars: defaults.thresholdChars,
-      keepRecent: defaults.keepRecent,
+      keepRecentTurns: defaults.keepRecentTurns,
     };
     if (choice.includes("custom")) {
       const threshold = await askNumber(ctx, "Offload threshold (chars)", defaults.thresholdChars, false);
       if (threshold === undefined || threshold === null) return;
-      const keepRecent = await askNumber(ctx, "Keep recent large outputs", defaults.keepRecent, true);
-      if (keepRecent === undefined || keepRecent === null) return;
+      const keepTurns = await askNumber(ctx, "Keep recent turns", defaults.keepRecentTurns, true);
+      if (keepTurns === undefined || keepTurns === null) return;
       options.thresholdChars = threshold;
-      options.keepRecent = keepRecent;
+      options.keepRecentTurns = keepTurns;
     }
-    const selection = computeSelection(ctx, options);
-    if (selection.selected.length === 0) {
-      ctx.ui.notify(nothingText(selection, options), "info");
+    const checkpoint = computeCheckpoint(ctx, options);
+    if (isEmptyCheckpoint(checkpoint)) {
+      ctx.ui.notify(nothingText(checkpoint, options), "info");
       return;
     }
     if (!options.apply) {
-      ctx.ui.notify(dryRunText(selection, options), "info");
+      ctx.ui.notify(dryRunText(checkpoint, options), "info");
       return;
     }
     const ok = await ctx.ui.confirm(
-      "Apply recall offload?",
-      `${dryRunText(selection, options)}\n\nThis replaces old entries with content pointers and rebuilds the prompt prefix once.`,
+      "Apply recall checkpoint?",
+      `${dryRunText(checkpoint, options)}\n\nThis offloads/trims old context and rebuilds the prompt prefix once.`,
     );
     if (!ok) return;
-    const result = await applySelection(selection, options, ctx);
+    const result = await applySelection(checkpoint, options, ctx);
     ctx.ui.notify(appliedText(result), "info");
   };
 
   pi.registerCommand("recall-offload", {
     description:
-      "Dry-run or offload old large tool results to content records; try /recall-offload help or menu",
+      "Dry-run or apply an explicit checkpoint: offload old tool results and trim old tool/thinking turns; try /recall-offload help or menu",
     getArgumentCompletions: (argumentText) => {
       const defaults = offloadDefaults();
       const hasTrailingSpace = /\s$/.test(argumentText);
@@ -634,10 +755,6 @@ export default function recall(pi: ExtensionAPI) {
           .filter((entry) => entry.text.startsWith(partial))
           .map((entry) => item(entry.text, entry.label, entry.description, entry.trailingSpace ?? true));
 
-      const thresholdValues = [...new Set([defaults.thresholdChars, 8000, 12000, 16000])]
-        .filter((value) => value > 0)
-        .sort((a, b) => a - b);
-      const keepValues = [...new Set([0, 2, 4, 8, defaults.keepRecent])].sort((a, b) => a - b);
       const first = baseTokens[0];
 
       if (first && (first === "help" || first === "menu" || first === "-h" || first === "--help" || first === "?")) {
@@ -645,52 +762,28 @@ export default function recall(pi: ExtensionAPI) {
       }
       if (baseTokens.length === 0) {
         return filter([
-          { text: "help", description: "Show usage and examples", trailingSpace: false },
+          { text: "help", description: "Show usage", trailingSpace: false },
           { text: "menu", description: "Interactive menu", trailingSpace: false },
-          { text: "apply", description: "Apply offload with defaults", trailingSpace: false },
-          ...thresholdValues.map((value) => ({
-            text: String(value),
-            description: value === defaults.thresholdChars ? "Default threshold (dry-run)" : "Dry-run threshold example",
-          })),
+          { text: "apply", description: "Apply checkpoint with defaults", trailingSpace: false },
           { text: "-a", description: "Apply flag" },
           { text: "-t", description: "Threshold flag (chars)" },
-          { text: "-k", description: "Keep-recent flag (count)" },
+          { text: "-k", description: "Keep-turns flag (turns)" },
           { text: "-h", description: "Help flag", trailingSpace: false },
         ]);
       }
-      if (first === "apply" || first === "-a") {
-        return filter(
-          thresholdValues.map((value) => ({
-            text: String(value),
-            description: "Threshold (chars) then optional keepRecent",
-          })),
-        );
-      }
-      if (first === "-t" || first === "--threshold") {
-        if (baseTokens.length === 1) {
-          return filter(thresholdValues.map((value) => ({ text: String(value), description: "Threshold (chars)" })));
-        }
-        return null;
-      }
-      if (first === "-k" || first === "--keep-recent") {
-        if (baseTokens.length === 1) {
-          return filter(keepValues.map((value) => ({ text: String(value), description: "Keep recent large outputs" })));
-        }
+      if (first === "apply" || first === "-a" || first === "-t" || first === "--threshold" || first === "-k" || first === "--keep-turns") {
         return null;
       }
       if (first && /^\d+$/.test(first)) {
         if (baseTokens.length === 1) {
           return filter([
-            ...keepValues.map((value) => ({
-              text: String(value),
-              description: value === defaults.keepRecent ? "Default keep recent" : "Keep recent large outputs",
-            })),
-            { text: "apply", description: "Apply offload with this threshold", trailingSpace: false },
+            { text: "apply", description: "Apply checkpoint with this threshold", trailingSpace: false },
+            { text: "dry", description: "Dry-run only", trailingSpace: false },
           ]);
         }
         if (baseTokens.length === 2 && /^\d+$/.test(baseTokens[1])) {
           return filter([
-            { text: "apply", description: "Apply offload", trailingSpace: false },
+            { text: "apply", description: "Apply checkpoint", trailingSpace: false },
             { text: "dry", description: "Dry-run only", trailingSpace: false },
           ]);
         }
@@ -710,16 +803,16 @@ export default function recall(pi: ExtensionAPI) {
           ctx.ui.notify(offloadHelp(defaults), "info");
           return;
         }
-        const selection = computeSelection(ctx, options);
-        if (selection.selected.length === 0) {
-          ctx.ui.notify(nothingText(selection, options), "info");
+        const checkpoint = computeCheckpoint(ctx, options);
+        if (isEmptyCheckpoint(checkpoint)) {
+          ctx.ui.notify(nothingText(checkpoint, options), "info");
           return;
         }
         if (!options.apply) {
-          ctx.ui.notify(dryRunText(selection, options), "info");
+          ctx.ui.notify(dryRunText(checkpoint, options), "info");
           return;
         }
-        const result = await applySelection(selection, options, ctx);
+        const result = await applySelection(checkpoint, options, ctx);
         ctx.ui.notify(appliedText(result), "info");
       } catch (error) {
         notifyError(ctx, error);
