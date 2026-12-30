@@ -17,6 +17,9 @@ Current coverage (unit):
 - event index: Chinese/English/role search, neighbor reads, truncation;
 - count action: FTS/short query, role/kind/tool filters, distinct multi-chunk record counting,
   cross-session raw/lazy counts;
+- checkpoint window trim: text preservation, old thinking/toolCall/toolResult collapse, recent-turn
+  retention, hidden-toolResult idempotency, `keepRecentTurns=0` disable, high-water warning/latch/
+  rearm, `autoTrimRatio` validation/default;
 - content capture:
   - spill file streamed losslessly and temp file deletion does not lose content;
   - small plain results create no records; duplicate structuredContent skipped; distinct structured kept;
@@ -33,7 +36,7 @@ Current coverage (unit):
 - session isolation: separate storage dirs, no cross-session visibility;
 - compaction evidence index: hidden span pointer, recent user message, dedup, retrieval after
   compaction;
-- `/recall-offload`: dry-run/apply/context_edit descriptors/completions;
+- `/recall-offload`: dry-run/apply/context_edit descriptors, window trim, completions;
 - fork copies content segments and rebuilds searchable/readable records;
 - raw JSONL discovery/search/neighbor read, cross-session raw scope without cache writes, and lazy
   mixed indexed/raw scope with background per-session event indexing and read-only record get;

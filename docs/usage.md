@@ -1,20 +1,5 @@
 # Usage
 
-## Install
-
-```sh
-pi install npm:@jalaxy33/pi-recall
-```
-
-Or from Git:
-
-```sh
-pi install git:github.com/jalaxy33/pi-recall
-```
-
-Requires Pi and Node.js 22.19 or newer (built-in `node:sqlite` and zstd are required). After
-installing, run `/reload` in existing sessions or start a new session. Verify the `recall` tool.
-
 ## Configuration
 
 Config path: `~/.pi/agent/recall.json` (override with `PI_RECALL_CONFIG`). Read when the extension
@@ -25,7 +10,8 @@ for editor validation/completion.
 | Key | Default | Meaning |
 |---|---|---|
 | `offloadThresholdChars` | `4000` | replace larger tool results in context; `0` disables context replacement but still captures spills/images/structured content |
-| `offloadKeepRecent` | `4` | default `--keep-recent` for `/recall-offload` |
+| `keepRecentTurns` | `8` | recent assistant-tool turns kept complete at checkpoint; older thinking/tool calls/results collapse to recall pointers; `0` disables window trimming |
+| `autoTrimRatio` | `0.6` | auto checkpoint high-water as a fraction of model context window (0–1); `0` disables automatic trimming; warns once at 90% of this ratio |
 | `crossSessionScan` | `lazy` | `raw` scans JSONL only; `lazy` scans JSONL for missing/stale sessions and builds per-session event indexes in background |
 
 Precedence for threshold: `/recall-offload` arguments > `PI_RECALL_OFFLOAD_CHARS` > config > defaults.
@@ -94,18 +80,21 @@ never creates caches for other sessions; `lazy` mode creates only per-session de
 
 ```text
 /recall-offload
-/recall-offload 12000 2
-/recall-offload 12000 2 apply
+/recall-offload 12000 8
+/recall-offload 12000 8 apply
 /recall-offload apply
-/recall-offload -t 12000 -k 2 -a
+/recall-offload -t 12000 -k 8 -a
 /recall-offload help
 /recall-offload menu
 ```
 
-- Default is dry-run: reports eligible/selected counts and estimated token savings.
-- `apply` captures selected old tool results into content records and appends `context_edit`
-  replacements; next request rebuilds its prompt prefix once.
-- `keepRecent` keeps the most recent N eligible large outputs unchanged; `0` is allowed.
+- Default is dry-run: reports old tool-result offload counts and old assistant-turn trim counts.
+- `apply` captures selected old tool results into content records, replaces large results with
+  descriptors, and collapses old assistant thinking/tool calls/tool results beyond `keepRecentTurns`
+  into recall pointers; next request rebuilds its prompt prefix once.
+- `keepRecentTurns` keeps the most recent N assistant-tool turns complete; `0` disables window
+  trimming (`-k/--keep-turns`). Auto-trim uses `autoTrimRatio` (default 0.6 of contextWindow;
+  `0` disables), warns once at 90% of the ratio, and latches until usage falls below the threshold.
 - `menu` provides interactive selection and custom values; argument completion is supported.
 
 ## Workflows

@@ -15,9 +15,6 @@ sessions/<session-id>/
 
 Session ids are sanitized for filenames; collisions are avoided with a short hash suffix.
 
-Old versions stored `<session>.sqlite` and `<session>/artifacts/*.txt`. Those are obsolete and can be
-deleted; the new code does not read them.
-
 ## Segment pack format
 
 Segments are append-only and immutable. Session directories use mode 0700 and index/segment files
