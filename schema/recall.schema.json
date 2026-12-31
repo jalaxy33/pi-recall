@@ -20,7 +20,7 @@
       "type": "integer",
       "minimum": 0,
       "default": 8,
-      "description": "Number of most recent assistant-tool turns kept complete at checkpoints; older thinking/tool calls/tool results are collapsed to recall pointers. 0 disables window trimming."
+      "description": "Number of most recent assistant-tool turns kept complete at checkpoints; older thinking/tool calls and tool results are removed from context and summarized by one merged recall notice. 0 disables window trimming."
     },
     "autoTrimRatio": {
       "type": "number",

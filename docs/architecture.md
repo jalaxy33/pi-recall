@@ -52,9 +52,10 @@ and filters are specified in [Usage](usage.md).
   compaction id.
 - Entry-time offload is append-only and deterministic.
 - Checkpoint trimming runs only via `/recall-offload` or the configured high-water checkpoint
-  (`autoTrimRatio`), keeping recent `keepRecentTurns` assistant-tool turns complete and collapsing
-  older thinking/tool calls/tool results into persistent recall pointers. High-water behavior,
-  warnings, and off-ramps are specified in [Usage](usage.md).
+  (`autoTrimRatio`), keeping recent `keepRecentTurns` assistant-tool turns complete. Older
+  assistant turns keep visible text plus a bounded `[trimmed: ...]` clue from tool calls/error
+  results; thinking is dropped and paired tool results are hidden. High-water behavior, warnings,
+  and off-ramps are specified in [Usage](usage.md).
 
 ## Lifecycle
 

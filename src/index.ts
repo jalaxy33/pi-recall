@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -23,6 +24,7 @@ import { planWindowTrim, type WindowTrimPlan } from "./window.ts";
 import {
   countRawSession,
   discoverRawSessions,
+  readRawEntryTexts,
   readRawSessionEntries,
   readRawSessionEntry,
   searchRawSession,
@@ -169,6 +171,7 @@ const recallSchema = Type.Object({
   before: Type.Optional(Type.Number({ description: "entry neighbors; max 5" })),
   after: Type.Optional(Type.Number({ description: "entry neighbors; max 5" })),
   max_chars: Type.Optional(Type.Number({ description: "search 600; get 8000" })),
+  include_thinking: Type.Optional(Type.Boolean({ description: "entry get: include raw thinking" })),
 });
 
 export default function recall(pi: ExtensionAPI) {
@@ -250,16 +253,112 @@ export default function recall(pi: ExtensionAPI) {
     return true;
   };
 
-  const appendTrimEdits = (plan: WindowTrimPlan, ctx: ExtensionContext): boolean => {
-    if (plan.edits.length === 0) return false;
+  const appendContextEditIfChanged = (
+    ctx: ExtensionContext,
+    targetId: string,
+    replacement: { content: any[] } | null,
+  ): boolean => {
     const manager = ctx.sessionManager as unknown as {
       appendContextEdit?: (targetId: string, replacement: { content: any[] } | null) => string;
     };
     if (typeof manager.appendContextEdit !== "function") return false;
-    for (const edit of plan.edits) {
-      manager.appendContextEdit(edit.targetId, edit.replacement);
+    const entries = ctx.sessionManager.getEntries();
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i] as any;
+      if (entry?.type !== "context_edit" || entry.targetId !== targetId) continue;
+      if (isDeepStrictEqual(entry.replacement, replacement)) return false;
+      break;
     }
+    manager.appendContextEdit(targetId, replacement);
     return true;
+  };
+
+  const WINDOW_TRIM_NOTICE_TYPE = "pi-recall-window-trim";
+  const trimNoticeContent = (turns: number, hidden: number): string =>
+    `[Earlier thinking and tool activity were omitted from context (${turns} turn(s), ${hidden} tool result(s)); use recall for tool history.]`;
+
+  const noticeText = (value: unknown): string => {
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) {
+      return value
+        .map((block) => (block && typeof block === "object" && typeof (block as any).text === "string" ? (block as any).text : ""))
+        .filter(Boolean)
+        .join("\n");
+    }
+    return "";
+  };
+
+  const noticeCounts = (entry: any, edit: any): { content: string; turns: number; hidden: number } => {
+    const visible = !edit || edit.replacement !== null;
+    const content = visible
+      ? noticeText(edit?.replacement?.content ?? entry.content)
+      : noticeText(entry.content);
+    const match = content.match(/\((\d+)\s+turn\(s\)(?:,\s*(\d+)\s+tool result\(s\))?\)/);
+    const turns = match ? Number(match[1]) : Number(entry.details?.trimmedTurns ?? 0);
+    const hiddenCount = match ? Number(match[2] ?? 0) : Number(entry.details?.hiddenToolResults ?? 0);
+    return { content, turns: Number.isFinite(turns) ? turns : 0, hidden: Number.isFinite(hiddenCount) ? hiddenCount : 0 };
+  };
+
+  const syncWindowTrimNotice = (
+    ctx: ExtensionContext,
+    addedTurns = 0,
+    addedHidden = 0,
+  ): boolean => {
+    const manager = ctx.sessionManager as unknown as {
+      getBranch?: () => any[];
+      getEntries: () => any[];
+      appendContextEdit?: (targetId: string, replacement: { content: any } | null) => string;
+    };
+    const entries = typeof manager.getBranch === "function" ? manager.getBranch() : manager.getEntries();
+    const latestEdit = new Map<string, any>();
+    for (const entry of entries) {
+      if (entry?.type === "context_edit") latestEdit.set(entry.targetId, entry);
+    }
+    const notices = entries
+      .filter((entry) => entry?.type === "custom_message" && entry.customType === WINDOW_TRIM_NOTICE_TYPE)
+      .map((entry) => {
+        const edit = latestEdit.get(entry.id);
+        const visible = !edit || edit.replacement !== null;
+        return { entry, id: entry.id as string, visible, ...noticeCounts(entry, edit) };
+      });
+    const addTurns = Math.max(0, addedTurns);
+    const addHidden = Math.max(0, addedHidden);
+    if (notices.length === 0) {
+      if (addTurns <= 0 && addHidden <= 0) return false;
+      pi.sendMessage({
+        customType: WINDOW_TRIM_NOTICE_TYPE,
+        content: trimNoticeContent(addTurns, addHidden),
+        display: false,
+        details: { trimmedTurns: addTurns, hiddenToolResults: addHidden },
+      });
+      return true;
+    }
+    const visibleNotices = notices.filter((notice) => notice.visible);
+    const base = visibleNotices.length > 0 ? visibleNotices : notices;
+    const baseTurns = base.reduce((sum, notice) => sum + notice.turns, 0);
+    const baseHidden = base.reduce((sum, notice) => sum + notice.hidden, 0);
+    const content = trimNoticeContent(baseTurns + addTurns, baseHidden + addHidden);
+    const survivor = (visibleNotices.length > 0 ? visibleNotices[visibleNotices.length - 1] : notices[notices.length - 1])!;
+    if (typeof manager.appendContextEdit !== "function") return false;
+    let changed = false;
+    for (const notice of notices) {
+      if (notice.id === survivor.id || !notice.visible) continue;
+      manager.appendContextEdit(notice.id, null);
+      changed = true;
+    }
+    if (!survivor.visible || survivor.content !== content) {
+      manager.appendContextEdit(survivor.id, { content });
+      changed = true;
+    }
+    return changed;
+  };
+
+  const appendTrimEdits = (plan: WindowTrimPlan, ctx: ExtensionContext): boolean => {
+    let appended = 0;
+    for (const edit of plan.edits) {
+      if (appendContextEditIfChanged(ctx, edit.targetId, edit.replacement)) appended++;
+    }
+    return appended > 0;
   };
 
   const formatRatioPercent = (ratio: number): string =>
@@ -294,6 +393,7 @@ export default function recall(pi: ExtensionAPI) {
         config.keepRecentTurns,
       );
       if (!appendTrimEdits(plan, ctx)) return;
+      syncWindowTrimNotice(ctx, plan.trimmedTurns, plan.hiddenToolResults);
       autoTrimArmed = false;
       autoTrimWarned = true;
       ctx.ui?.notify(
@@ -615,7 +715,7 @@ export default function recall(pi: ExtensionAPI) {
       insertCapture(store, sessionId, item.toolCallId, item.toolName, capture);
       const hiddenByTrim = trimPlan.hiddenToolResultIds.has(item.entryId);
       if (!hiddenByTrim) {
-        manager.appendContextEdit(item.entryId, { content: capture.content as any[] });
+        appendContextEditIfChanged(ctx, item.entryId, { content: capture.content as any[] });
       }
       const descriptorChars = hiddenByTrim
         ? 0
@@ -626,10 +726,13 @@ export default function recall(pi: ExtensionAPI) {
       savedChars += Math.max(0, item.rawText.length - descriptorChars);
       offloaded++;
     }
-    if (trimPlan.edits.length > 0) {
-      appendTrimEdits(trimPlan, ctx);
-      autoTrimArmed = false;
-    }
+    const trimApplied = trimPlan.edits.length > 0 && appendTrimEdits(trimPlan, ctx);
+    if (trimApplied) autoTrimArmed = false;
+    syncWindowTrimNotice(
+      ctx,
+      trimApplied ? trimPlan.trimmedTurns : 0,
+      trimApplied ? trimPlan.hiddenToolResults : 0,
+    );
     scheduleIndexing(ctx);
     return {
       offloaded,
@@ -719,7 +822,13 @@ export default function recall(pi: ExtensionAPI) {
     }
     const checkpoint = computeCheckpoint(ctx, options);
     if (isEmptyCheckpoint(checkpoint)) {
-      ctx.ui.notify(nothingText(checkpoint, options), "info");
+      const noticeChanged = options.apply ? syncWindowTrimNotice(ctx, 0, 0) : false;
+      ctx.ui.notify(
+        noticeChanged
+          ? "pi-recall: merged trim notices into one. Next request will rebuild its prompt prefix once."
+          : nothingText(checkpoint, options),
+        "info",
+      );
       return;
     }
     if (!options.apply) {
@@ -805,7 +914,13 @@ export default function recall(pi: ExtensionAPI) {
         }
         const checkpoint = computeCheckpoint(ctx, options);
         if (isEmptyCheckpoint(checkpoint)) {
-          ctx.ui.notify(nothingText(checkpoint, options), "info");
+          const noticeChanged = options.apply ? syncWindowTrimNotice(ctx, 0, 0) : false;
+          ctx.ui.notify(
+            noticeChanged
+              ? "pi-recall: merged trim notices into one. Next request will rebuild its prompt prefix once."
+              : nothingText(checkpoint, options),
+            "info",
+          );
           return;
         }
         if (!options.apply) {
@@ -1146,7 +1261,7 @@ export default function recall(pi: ExtensionAPI) {
           const sessionPart = scope === "all" ? ` session=${hit.sessionId}${source}` : "";
           lines.push(
             [
-              `[${index++}] record=${hit.recordId} chunk_id=${hit.chunkId} kind=${hit.kind} ` +
+              `[${index++}] record=${hit.recordId} kind=${hit.kind} ` +
                 `tool=${hit.toolName} chars=${hit.chars} lines=${hit.lines}${line}${sessionPart}`,
               hit.snippet,
               `cursor=${hit.cursor}`,
@@ -1159,9 +1274,8 @@ export default function recall(pi: ExtensionAPI) {
               `raw=${rawSessionsRead}${lazyQueuedCount ? `, lazyQueued=${lazyQueuedCount}` : ""})`
             : "";
         const header =
-          `Found ${events.length} entry result(s) and ${records.length} record result(s)${scopeNote}; ` +
-          `showing ${takeEvents.length + takeRecords.length}. ` +
-          `Use recall with action="get" with entry_id, record_id, chunk_id, or cursor.\n\n`;
+          `Found ${events.length} entries, ${records.length} records${scopeNote}; ` +
+          `showing ${takeEvents.length + takeRecords.length}.\n\n`;
         return {
           content: [{ type: "text", text: header + lines.join("\n\n") }],
           details: {
@@ -1184,9 +1298,11 @@ export default function recall(pi: ExtensionAPI) {
         const entryId = params.entry_id?.trim();
         if (entryId) {
           let rows;
+          let rawSessionFile: string | null = null;
           if (targetSessionId !== sessionId) {
             const info = discoverRawSessions().find((item) => item.sessionId === targetSessionId);
             if (!info) throw new Error(`Raw session ${targetSessionId} was not found`);
+            rawSessionFile = info.sessionFile;
             rows = readRawSessionEntry(info, entryId, params.before, params.after);
           } else {
             rows = getStore(sessionId).read({
@@ -1195,6 +1311,24 @@ export default function recall(pi: ExtensionAPI) {
               before: params.before,
               after: params.after,
             });
+            rawSessionFile = ctx.sessionManager.getSessionFile() ?? null;
+          }
+          if (params.include_thinking === true) {
+            let rawText: string | undefined;
+            if (targetSessionId === sessionId) {
+              const original = ctx.sessionManager
+                .getEntries()
+                .find((entry: any) => entry?.type === "message" && entry?.id === entryId);
+              if (original) rawText = entryToText(original, { includeThinking: true })?.text;
+            }
+            if (rawText === undefined && rawSessionFile && existsSync(rawSessionFile)) {
+              rawText = readRawEntryTexts(rawSessionFile, [entryId], { includeThinking: true }).get(entryId);
+            }
+            if (rawText !== undefined) {
+              rows = rows.map((row) =>
+                row.entryId === entryId ? { ...row, text: rawText as string } : row,
+              );
+            }
           }
           const maxChars = Math.min(100000, Math.max(20, Math.floor(params.max_chars ?? 8000)));
           const rendered = rows
@@ -1265,16 +1399,19 @@ export default function recall(pi: ExtensionAPI) {
               },
             };
           }
+          const chunkPart =
+            result.record.chunkCount > 1
+              ? `chunk=${result.chunkIndex + 1}/${result.record.chunkCount} `
+              : "";
+          const linePart = result.startLine > 1 ? `line=${result.startLine} ` : "";
           const header =
             `[record=${result.record.recordId} kind=${result.record.kind} ` +
-            `tool=${result.record.toolName} chunk_id=${result.chunkId} ` +
-            `chunk=${result.chunkIndex + 1}/${result.record.chunkCount}` +
-            (result.startLine > 0 ? ` line=${result.startLine}` : "") +
-            ` chars=${result.record.chars} lines=${result.record.lines}` +
+            `tool=${result.record.toolName} ${chunkPart}${linePart}` +
+            `chars=${result.record.chars} lines=${result.record.lines}` +
             (targetSessionId !== sessionId ? ` session=${targetSessionId}` : "") +
             `]`;
           const footer = result.nextCursor
-            ? `\n\n[... truncated; next_cursor=${result.nextCursor}]`
+            ? `\n\n... next_cursor=${result.nextCursor}`
             : "";
           return {
             content: [{ type: "text", text: `${header}\n${result.text ?? ""}${footer}` }],

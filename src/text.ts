@@ -34,6 +34,17 @@ function textBlocks(content: unknown): string {
   return parts.join("\n");
 }
 
+function thinkingBlocks(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const raw of content) {
+    const block = asRecord(raw);
+    if (!block || block.type !== "thinking") continue;
+    if (typeof block.thinking === "string" && block.thinking.trim()) parts.push(block.thinking);
+  }
+  return parts.join("\n");
+}
+
 function toolCallsText(content: unknown): string {
   if (!Array.isArray(content)) return "";
   const calls: string[] = [];
@@ -53,7 +64,7 @@ function toolCallsText(content: unknown): string {
   return calls.join("; ");
 }
 
-function messageText(message: RecordValue): EntryText | null {
+function messageText(message: RecordValue, includeThinking = false): EntryText | null {
   const role = typeof message.role === "string" ? message.role : "unknown";
   const kind = "message";
   if (role === "system") {
@@ -64,9 +75,11 @@ function messageText(message: RecordValue): EntryText | null {
     return { role, kind, toolName: null, text: `[User]\n${textBlocks(message.content)}` };
   }
   if (role === "assistant") {
+    const thinking = includeThinking ? thinkingBlocks(message.content) : "";
     const text = textBlocks(message.content);
     const calls = toolCallsText(message.content);
     const parts: string[] = [];
+    if (thinking) parts.push(`[Assistant thinking]\n${thinking}`);
     if (text) parts.push(`[Assistant]\n${text}`);
     if (calls) parts.push(`[Assistant tool calls]\n${calls}`);
     return { role, kind, toolName: null, text: parts.join("\n\n") };
@@ -108,7 +121,10 @@ function messageText(message: RecordValue): EntryText | null {
   return null;
 }
 
-export function entryToText(entry: unknown): EntryText | null {
+export function entryToText(
+  entry: unknown,
+  options: { includeThinking?: boolean } = {},
+): EntryText | null {
   const record = asRecord(entry);
   if (!record || typeof record.type !== "string") return null;
   const type = record.type;
@@ -116,7 +132,7 @@ export function entryToText(entry: unknown): EntryText | null {
   if (type === "message") {
     const message = asRecord(record.message);
     if (!message) return null;
-    const result = messageText(message);
+    const result = messageText(message, Boolean(options.includeThinking));
     if (!result) return null;
     return result.text.trim() ? { ...result, text: result.text.trim() } : null;
   }

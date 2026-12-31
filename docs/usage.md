@@ -10,7 +10,7 @@ for editor validation/completion.
 | Key | Default | Meaning |
 |---|---|---|
 | `offloadThresholdChars` | `4000` | replace larger tool results in context; `0` disables context replacement but still captures spills/images/structured content |
-| `keepRecentTurns` | `8` | recent assistant-tool turns kept complete at checkpoint; older thinking/tool calls/results collapse to recall pointers; `0` disables window trimming |
+| `keepRecentTurns` | `8` | recent assistant-tool turns kept complete at checkpoint; older thinking/tool calls/results are trimmed to visible text, bounded tool clues, and one merged recall notice; `0` disables window trimming |
 | `autoTrimRatio` | `0.6` | auto checkpoint high-water as a fraction of model context window (0–1); `0` disables automatic trimming; warns once at 90% of this ratio |
 | `crossSessionScan` | `lazy` | `raw` scans JSONL only; `lazy` scans JSONL for missing/stale sessions and builds per-session event indexes in background |
 
@@ -21,6 +21,7 @@ Environment:
 - `PI_RECALL_DIR`: override storage base directory.
 - `PI_RECALL_CONFIG`: override config path.
 - `PI_RECALL_OFFLOAD_CHARS`: override threshold.
+- `PI_RECALL_AUTO_TRIM_RATIO`: override the auto-trim ratio (0–1).
 - `PI_RECALL_CROSS_SESSION_SCAN`: override `raw`/`lazy` cross-session scanning.
 - `PI_RECALL_SESSIONS_DIR`: override raw Pi sessions directory for discovery.
 
@@ -31,12 +32,13 @@ Environment:
 ```text
 recall({ action: "search", query, kind?, tool?, role?, limit?, max_chars?, scope? })
 recall({ action: "count", query, kind?, tool?, role?, scope? })
-recall({ action: "get", entry_id?, record_id?, chunk_id?, cursor?, before?, after?, max_chars?, session? })
+recall({ action: "get", entry_id?, record_id?, chunk_id?, cursor?, before?, after?, max_chars?, session?, include_thinking? })
 ```
 
 - `action=search`: searches current-session entries and captured content chunks. Limits: `limit`
   1–20 default 5; `max_chars` snippet 200–4000 default 600. Results include entry hits and
-  record/chunk hits with `record_id`, `chunk_id`, line/source metadata, and a `cursor`.
+  record hits with `record_id`, kind/tool/size metadata, match line/source when present, and a
+  compact `cursor`.
 - `action=count`: complete count of matching entries and distinct records, with per-session
   breakdown. It uses AND term matching, ignores `limit`, returns no snippets, and supports
   `role`/`kind`/`tool` plus `scope="all"` (raw/lazy rules apply). Use it for questions like
@@ -44,6 +46,8 @@ recall({ action: "get", entry_id?, record_id?, chunk_id?, cursor?, before?, afte
   the exact marker query, e.g. `query: "<skill name=\"first-principles\""`.
 - `action=get`:
   - `entry_id` reads exact entry text with optional `before`/`after` neighbors (max 5);
+    `include_thinking: true` reads the original raw JSONL entry and includes its thinking blocks
+    (default search/get still omit thinking);
   - `record_id` reads captured content from the start;
   - `chunk_id` reads a specific chunk;
   - `cursor` continues from a search hit or previous truncation;
@@ -90,8 +94,10 @@ never creates caches for other sessions; `lazy` mode creates only per-session de
 
 - Default is dry-run: reports old tool-result offload counts and old assistant-turn trim counts.
 - `apply` captures selected old tool results into content records, replaces large results with
-  descriptors, and collapses old assistant thinking/tool calls/tool results beyond `keepRecentTurns`
-  into recall pointers; next request rebuilds its prompt prefix once.
+  descriptors, and collapses old assistant thinking/tool calls/tool results beyond `keepRecentTurns`:
+  visible assistant text stays, tool calls/error results leave a bounded `[trimmed: ...]` clue,
+  thinking is removed, and paired tool results are hidden; next request rebuilds its prompt prefix
+  once.
 - `keepRecentTurns` keeps the most recent N assistant-tool turns complete; `0` disables window
   trimming (`-k/--keep-turns`). Auto-trim uses `autoTrimRatio` (default 0.6 of contextWindow;
   `0` disables), warns once at 90% of the ratio, and latches until usage falls below the threshold.
@@ -120,7 +126,7 @@ recall({ action: "search", query: "HOOK_SPILL_MARKER_3319", kind: "spill" })
 Take the returned cursor or record id:
 
 ```text
-recall({ action: "get", cursor: "eyJyIjoi..." })
+recall({ action: "get", cursor: "rec_...:0:8000" })
 recall({ action: "get", record_id: "rec_...", max_chars: 8000 })
 ```
 

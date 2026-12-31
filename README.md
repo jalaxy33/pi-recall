@@ -13,8 +13,8 @@ session JSONL is never rewritten.
 - **Compaction support** — compaction adds recall pointers without replacing Pi's summary.
 - **Tool-result offload** — large tool results become compact descriptors while full content stays
   searchable.
-- **Checkpoint window trimming** — checkpoints keep recent turns complete and collapse older
-  tool/thinking content to recall pointers.
+- **Checkpoint window trimming** — checkpoints keep recent turns complete and remove older
+  tool/thinking content, leaving one merged recall notice.
 - **Per-session by default** — sessions stay isolated; explicit cross-session recall is read-only.
 - **Rebuildable indexes** — indexes can be deleted and rebuilt from raw history and content segments.
 - **Explicit prompt** — `/recall <query>` forces history search and exact read.

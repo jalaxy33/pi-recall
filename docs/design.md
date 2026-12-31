@@ -50,8 +50,11 @@ requirements fail loudly.
 - **Entry-time offload.** Large tool results become short descriptors when they enter context; full
   content is already captured locally. This is deterministic and append-only.
 - **Checkpoint window trimming.** At explicit or high-water checkpoints, recent assistant-tool turns
-  stay complete while older thinking/tool calls/tool results collapse into recall pointers. User and
-  visible assistant text remain. This bounds context growth without rewriting history every turn.
+  stay complete while older thinking/tool calls and tool results are removed from context. User and
+  visible assistant text remain; old assistant turns keep a bounded `[trimmed: ...]` clue from tool
+  calls (and error results) so the model knows what keywords to search. Thinking is removed without
+  content fragments; one merged recall notice tracks the trim across checkpoints. This bounds context growth without
+  rewriting history every turn.
 - **Single retrieval tool.** `recall` provides search, complete counts, and exact reads with source
   provenance and cursors. There are no hidden global-memory injections.
 - **Read-only cross-session recall.** Explicit `scope="all"` scans raw JSONL and fresh per-session

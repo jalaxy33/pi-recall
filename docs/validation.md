@@ -10,16 +10,19 @@ bun run eval        # keyword recall benchmark over existing session JSONL files
 
 Current coverage (unit):
 
-- entry text extraction skips thinking/system/label/non-content entries;
+- entry text extraction skips thinking/system/label/non-content entries by default, with explicit
+  `include_thinking` raw-entry get covered;
 - text chunker respects line, giant-line, UTF-8, and size boundaries;
 - zstd/raw codec roundtrip, streaming file chunker with CRLF/CJK, and Node >= 22.19 runtime check;
 - streaming 107MB spill capture with bounded memory and full-text search/read;
 - event index: Chinese/English/role search, neighbor reads, truncation;
 - count action: FTS/short query, role/kind/tool filters, distinct multi-chunk record counting,
   cross-session raw/lazy counts;
-- checkpoint window trim: text preservation, old thinking/toolCall/toolResult collapse, recent-turn
-  retention, hidden-toolResult idempotency, `keepRecentTurns=0` disable, high-water warning/latch/
-  rearm, `autoTrimRatio` validation/default;
+- checkpoint window trim: text preservation, bounded `[trimmed: ...]` tool/error clues and
+  truncation, thinking-only removal, old toolCall/toolResult removal, legacy marker cleanup,
+  one merged recall notice updated across checkpoints, recent-turn retention,
+  hidden-toolResult idempotency,
+  `keepRecentTurns=0` disable, high-water warning/latch/rearm, `autoTrimRatio` validation/default;
 - content capture:
   - spill file streamed losslessly and temp file deletion does not lose content;
   - small plain results create no records; duplicate structuredContent skipped; distinct structured kept;

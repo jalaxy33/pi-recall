@@ -191,6 +191,32 @@ export function readRawSessionEntries(
   return rows;
 }
 
+export function readRawEntryTexts(
+  sessionFile: string,
+  entryIds: Iterable<string>,
+  options: { includeThinking?: boolean } = {},
+): Map<string, string> {
+  const wanted = new Set(entryIds);
+  const out = new Map<string, string>();
+  if (wanted.size === 0) return out;
+  for (const line of readFileLines(sessionFile)) {
+    if (!line) continue;
+    let entry: Record<string, any>;
+    try {
+      entry = JSON.parse(line) as Record<string, any>;
+    } catch {
+      continue;
+    }
+    if (entry?.type === "session") continue;
+    const id = typeof entry?.id === "string" ? entry.id : "";
+    if (!id || !wanted.has(id) || out.has(id)) continue;
+    const extracted = entryToText(entry, options);
+    if (extracted) out.set(id, extracted.text);
+    if (out.size >= wanted.size) break;
+  }
+  return out;
+}
+
 export function searchRawSession(
   session: RawSessionInfo,
   query: string,

@@ -223,6 +223,8 @@ await check("extracts readable text and skips non-content entries", async () => 
   assert(records.length === 7, `expected 7 searchable entries, got ${records.length}`);
   const all = records.map((item) => item!.text).join("\n");
   assert(!all.includes("private reasoning"), "thinking must be skipped");
+  const withThinking = entryToText(entries[1], { includeThinking: true });
+  assert(withThinking?.text.includes("private reasoning"), "explicit thinking include failed");
   assert(!all.includes("system prompt noise"), "system prompt must be skipped");
   assert(all.includes("bun run build"), "user text missing");
   return `${entries.length} entries projected to ${records.length} searchable records`;
@@ -435,7 +437,9 @@ await check("captures spill, images and structured content; searches full text",
   });
   assert(full.text === body, "streamed spill content mismatch after source deletion");
 
-  const decodedCursor = decodeCursor(encodeCursor({ r: "rec_x", c: 2, o: 7 }));
+  const encodedCursor = encodeCursor({ r: "rec_x", c: 2, o: 7 });
+  assert(encodedCursor === "rec_x:2:7", "cursor should use compact encoding");
+  const decodedCursor = decodeCursor(encodedCursor);
   assert(decodedCursor.r === "rec_x" && decodedCursor.c === 2 && decodedCursor.o === 7, "cursor roundtrip failed");
 
   // Image + structured capture on the same tool result.
@@ -668,8 +672,33 @@ await check("extension indexes session, serves recall actions and captures spill
     undefined,
     ctx,
   );
-  expectIncludes(readResult.content.map((block: any) => block.text).join("\n"), "more characters", "entry truncation");
+  const readText = readResult.content.map((block: any) => block.text).join("\n");
+  expectIncludes(readText, "more characters", "entry truncation");
   assert(readResult.details.truncated === true, "read should report truncation");
+  assert(!readText.includes("chunk_id=") && !readText.includes("chunk=1/1"), "single-chunk get header should omit chunk fields");
+  const defaultThinkingRead = await search.execute(
+    "call-3-thinking-default",
+    { action: "get", entry_id: "e0000002" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert(
+    !defaultThinkingRead.content.map((block: any) => block.text).join("\n").includes("private reasoning"),
+    "thinking should be omitted by default",
+  );
+  const explicitThinkingRead = await search.execute(
+    "call-3-thinking-included",
+    { action: "get", entry_id: "e0000002", include_thinking: true },
+    undefined,
+    undefined,
+    ctx,
+  );
+  expectIncludes(
+    explicitThinkingRead.content.map((block: any) => block.text).join("\n"),
+    "private reasoning",
+    "explicit thinking read",
+  );
 
   // tool_result hook with spill file: full content preserved and searchable.
   const spillPath = join(root, "hook-spill.txt");
@@ -846,7 +875,7 @@ await check("checkpoint trims old turns and offloads large tool results", async 
   const extDir = join(root, "offload-old-index");
   process.env.PI_RECALL_DIR = extDir;
   process.env.PI_RECALL_OFFLOAD_CHARS = "0";
-  const { handlers, tools, commands } = createHarness();
+  const { handlers, tools, commands, sent } = createHarness();
   const command = commands.get("recall-offload");
   assert(command, "recall-offload command not registered");
   const completions = command.getArgumentCompletions;
@@ -922,6 +951,20 @@ await check("checkpoint trims old turns and offloads large tool results", async 
     }),
   ];
   const ctxEntries = projectionEntries.map((item) => item.sourceEntry);
+  ctxEntries.push({
+    id: "n-old",
+    type: "custom_message",
+    customType: "pi-recall-window-trim",
+    content: "[Earlier thinking and tool activity were omitted from context (1 turn(s), 1 tool result(s)); use recall for tool history.]",
+    display: false,
+  } as any);
+  ctxEntries.push({
+    id: "n-old2",
+    type: "custom_message",
+    customType: "pi-recall-window-trim",
+    content: "[Earlier thinking and tool activity were omitted from context (1 turn(s), 1 tool result(s)); use recall for tool history.]",
+    display: false,
+  } as any);
   const edits: Array<{ targetId: string; replacement: any }> = [];
   const notifications: string[] = [];
   const ctx: any = {
@@ -953,11 +996,15 @@ await check("checkpoint trims old turns and offloads large tool results", async 
   assert(byTarget.has("e-recent"), "recent large tool result should get descriptor");
   assert(!byTarget.has("a3"), "recent assistant turn should stay complete");
   const a1Content = byTarget.get("a1").content;
-  assert(a1Content.some((b: any) => b.type === "text" && b.text === "old visible text"), "assistant text lost");
-  assert(a1Content.some((b: any) => b.type === "text" && b.text.includes("Previous tool calls/outputs omitted")), "trim marker missing");
+  assert(a1Content.length === 2 && a1Content[0].type === "text" && a1Content[0].text === "old visible text", "assistant text expected");
+  assert(a1Content[1]?.type === "text" && a1Content[1].text === "[trimmed: bash one]", `unexpected assistant clue: ${JSON.stringify(a1Content[1])}`);
+  assert(!a1Content.some((b: any) => b.type === "text" && b.text.includes("Previous tool calls/outputs omitted")), "legacy per-message trim marker should not be generated");
   assert(!a1Content.some((b: any) => b.type === "thinking" || b.type === "toolCall"), "old thinking/toolCall remains");
-  const a2Content = byTarget.get("a2").content;
-  assert(a2Content.length === 1 && a2Content[0].text.includes("Previous tool calls/outputs omitted"), "assistant-only tool turn should keep marker");
+  const a2Content = byTarget.get("a2")?.content;
+  assert(Array.isArray(a2Content) && a2Content.length === 1 && a2Content[0].type === "text" && a2Content[0].text === "[trimmed: bash two]", "tool-only assistant clue expected");
+  assert(sent.length === 0, "trim should update the existing notice instead of emitting another");
+  assert(byTarget.get("n-old") === null, "older duplicate trim notice should be hidden");
+  expectIncludes(byTarget.get("n-old2").content, "(4 turn(s), 4 tool result(s))", "merged trim notice counts");
   expectIncludes(byTarget.get("e-recent").content[0].text, "<recall-record ", "recent descriptor missing");
 
   const search = tools.get("recall");
@@ -1018,7 +1065,12 @@ await check("fork copies content segments from the previous session", async () =
   return "fork copied segments and rebuilt searchable/readable record";
 });
 
-function writeRawSession(filePath: string, sessionId: string, cwd: string, entries: Array<{ role: string; text: string }>): void {
+function writeRawSession(
+  filePath: string,
+  sessionId: string,
+  cwd: string,
+  entries: Array<{ role: string; text: string; thinking?: string }>,
+): void {
   mkdirSync(join(filePath, ".."), { recursive: true });
   const lines = [
     JSON.stringify({
@@ -1038,7 +1090,13 @@ function writeRawSession(filePath: string, sessionId: string, cwd: string, entri
         timestamp: `2026-01-01T00:00:0${index}.000Z`,
         message: {
           role: item.role,
-          content: item.role === "assistant" ? [{ type: "text", text: item.text }] : item.text,
+          content:
+            item.role === "assistant"
+              ? [
+                  ...(item.thinking ? [{ type: "thinking", thinking: item.thinking }] : []),
+                  { type: "text", text: item.text },
+                ]
+              : item.text,
           timestamp: index,
         },
       }),
@@ -1081,6 +1139,7 @@ await check("scope=all raw mode searches other sessions without writes", async (
   process.env.PI_RECALL_CROSS_SESSION_SCAN = "raw";
   writeRawSession(join(sessionsDir, "s.jsonl"), "raw-other", "/tmp/raw-other", [
     { role: "user", text: "跨会话标记 RAW_ONLY_TOKEN_3141" },
+    { role: "assistant", text: "普通回复 RAW_NORMAL_REPLY", thinking: "RAW_THINKING_SECRET_9912" },
   ]);
   const { handlers, tools } = createHarness();
   const ctx: any = createCtx("sess-current-raw", () => []);
@@ -1115,6 +1174,26 @@ await check("scope=all raw mode searches other sessions without writes", async (
     ctx,
   );
   expectIncludes(got.content.map((block: any) => block.text).join("\n"), "RAW_ONLY_TOKEN_3141", "raw cross get");
+  const gotAssistant = await search.execute(
+    "raw-get-assistant",
+    { action: "get", entry_id: "raw-other-e1", session: "raw-other" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const assistantText = gotAssistant.content.map((block: any) => block.text).join("\n");
+  expectIncludes(assistantText, "RAW_NORMAL_REPLY", "raw assistant get");
+  assert(!assistantText.includes("RAW_THINKING_SECRET_9912"), "thinking should be hidden by default");
+  const gotThinking = await search.execute(
+    "raw-get-thinking",
+    { action: "get", entry_id: "raw-other-e1", session: "raw-other", include_thinking: true },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const thinkingText = gotThinking.content.map((block: any) => block.text).join("\n");
+  expectIncludes(thinkingText, "RAW_NORMAL_REPLY", "raw assistant get with thinking");
+  expectIncludes(thinkingText, "RAW_THINKING_SECRET_9912", "explicit thinking include");
   for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
   delete process.env.PI_RECALL_CROSS_SESSION_SCAN;
   delete process.env.PI_RECALL_SESSIONS_DIR;
@@ -1340,7 +1419,34 @@ await check("planWindowTrim preserves text and recent turns", async () => {
   assert(ids.get("r1") === null, "old tool result not hidden");
   const content = (ids.get("a1") as any).content;
   assert(content.some((b: any) => b.type === "text" && b.text === "keep me"), "text lost");
+  assert(content.some((b: any) => b.type === "text" && b.text === "[trimmed: bash]"), "tool call clue missing");
+  assert(!content.some((b: any) => b.type === "text" && b.text.includes("Previous tool calls/outputs omitted")), "legacy marker should not be generated");
   assert(!content.some((b: any) => b.type === "thinking" || b.type === "toolCall"), "thinking/toolCall retained");
+  const legacyProjection = [
+    entry("lu", { role: "user", content: "task" }),
+    entry("lm", {
+      role: "assistant",
+      content: [{ type: "text", text: "[Previous tool calls/outputs omitted; use recall to search history.]" }],
+    }),
+    entry("lt", {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "old" },
+        { type: "toolCall", id: "ltc", name: "bash", arguments: {} },
+      ],
+    }),
+    entry("lr", { role: "toolResult", toolCallId: "ltc", toolName: "bash", content: [{ type: "text", text: "old out" }] }),
+    entry("lthought", { role: "assistant", content: [{ type: "thinking", thinking: "only thought" }] }),
+    entry("lrecent", { role: "assistant", content: [{ type: "text", text: "recent" }] }),
+  ];
+  const legacyPlan = planWindowTrim(legacyProjection as any, 1);
+  const legacyIds = new Map(legacyPlan.edits.map((e) => [e.targetId, e.replacement]));
+  assert(legacyIds.get("lm") === null, "legacy marker-only assistant not hidden");
+  const ltContent = legacyIds.get("lt")?.content;
+  assert(Array.isArray(ltContent) && ltContent.length === 1 && ltContent[0].type === "text" && ltContent[0].text === "[trimmed: bash]", "tool-only assistant clue expected");
+  assert(legacyIds.get("lr") === null, "old tool result not hidden");
+  assert(legacyIds.get("lthought") === null, "thinking-only assistant should be hidden");
+  assert(!legacyIds.has("lrecent"), "recent assistant edited");
   const disabled = planWindowTrim(projection as any, 0);
   assert(disabled.edits.length === 0, "keepRecentTurns=0 should disable trimming");
   const alreadyHidden = projection.map((item) =>
@@ -1348,7 +1454,140 @@ await check("planWindowTrim preserves text and recent turns", async () => {
   );
   const second = planWindowTrim(alreadyHidden as any, 1);
   assert(second.hiddenToolResults === 0 && !second.edits.some((e) => e.targetId === "r1"), "already hidden tool result edited again");
-  return "text preserved; old thinking/toolCalls/toolResults trimmed; recent untouched; hidden tool results not re-edited";
+  const clueProjection = [
+    entry("cu", { role: "user", content: "task" }),
+    entry("ca", {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "c1", name: "bash", arguments: { command: "npm test" } },
+        { type: "toolCall", id: "c2", name: "read", arguments: { path: "a.ts" } },
+        { type: "toolCall", id: "c3", name: "grep", arguments: { pattern: "foo" } },
+        { type: "toolCall", id: "c4", name: "edit", arguments: { file_path: "b.ts" } },
+        { type: "toolCall", id: "c5", name: "bash", arguments: { command: "extra" } },
+      ],
+    }),
+    entry("cr", {
+      role: "toolResult",
+      toolCallId: "c1",
+      toolName: "bash",
+      isError: true,
+      content: [{ type: "text", text: "Exit code 1 failed tests" }],
+    }),
+    entry("crecent", { role: "assistant", content: [{ type: "text", text: "recent" }] }),
+  ];
+  const cluePlan = planWindowTrim(clueProjection as any, 1);
+  const clueContent = (new Map(cluePlan.edits.map((e) => [e.targetId, e.replacement])).get("ca") as any).content;
+  const clueBlock = clueContent.find((b: any) => b.type === "text");
+  assert(clueBlock && clueBlock.text.startsWith("[trimmed: ") && clueBlock.text.length <= 100, "clue format/length wrong");
+  assert(clueBlock.text.includes("bash npm test") && clueBlock.text.includes("read a.ts"), "clue keywords missing");
+  assert(clueBlock.text.includes("+2 more"), "clue tool cap missing");
+  assert(!clueBlock.text.includes("{"), "clue should not contain JSON noise");
+  const errorProjection = [
+    entry("eu", { role: "user", content: "task" }),
+    entry("ea", {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "e1", name: "bash", arguments: { command: "npm test" } }],
+    }),
+    entry("er", {
+      role: "toolResult",
+      toolCallId: "e1",
+      toolName: "bash",
+      isError: true,
+      content: [{ type: "text", text: "Exit code 1 failed tests" }],
+    }),
+    entry("erecent", { role: "assistant", content: [{ type: "text", text: "recent" }] }),
+  ];
+  const errorPlan = planWindowTrim(errorProjection as any, 1);
+  const errorContent = (new Map(errorPlan.edits.map((e) => [e.targetId, e.replacement])).get("ea") as any).content;
+  const errorClue = errorContent.find((b: any) => b.type === "text" && b.text.includes("bash error"));
+  assert(errorClue && errorClue.text.includes("bash error: failed tests"), "error result clue missing");
+  const codemodeProjection = [
+    entry("cdu", { role: "user", content: "task" }),
+    entry("cda", {
+      role: "assistant",
+      content: [
+        {
+          type: "toolCall",
+          id: "cd1",
+          name: "codemode",
+          arguments: { code: 'const r = await tools.read({ path: "/home/dai/Repos/mypi/pi-recall/src/window.ts", offset: 1 }); return r;' },
+        },
+        {
+          type: "toolCall",
+          id: "cd2",
+          name: "codemode",
+          arguments: { code: 'const r = await tools.grep({ pattern: "trim|omitted|thinking", path: "/home/dai/Repos/mypi/pi-recall/docs" }); return r;' },
+        },
+      ],
+    }),
+    entry("cdrecent", { role: "assistant", content: [{ type: "text", text: "recent" }] }),
+  ];
+  const codemodePlan = planWindowTrim(codemodeProjection as any, 1);
+  const codemodeContent = (new Map(codemodePlan.edits.map((e) => [e.targetId, e.replacement])).get("cda") as any).content;
+  const codemodeClue = codemodeContent.find((b: any) => b.type === "text");
+  assert(codemodeClue && codemodeClue.text.includes("codemode read window.ts"), "codemode read clue missing");
+  assert(codemodeClue.text.includes("codemode grep trim"), "codemode grep clue missing");
+  assert(!codemodeClue.text.includes("code const"), "codemode boilerplate clue leaked");
+  const oldClueProjection = [
+    {
+      sourceEntry: {
+        type: "message",
+        id: "oca",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        message: {
+          role: "assistant",
+          content: [{
+            type: "toolCall",
+            id: "oc1",
+            name: "codemode",
+            arguments: { code: 'const r = await tools.read({ path: "/home/dai/Repos/mypi/pi-recall/src/window.ts", offset: 1 }); return r;' },
+          }],
+        },
+      },
+      messages: [{
+        role: "assistant",
+        content: [{ type: "text", text: "[trimmed: codemode code const r]" }],
+      }],
+    },
+    entry("ocrecent", { role: "assistant", content: [{ type: "text", text: "recent" }] }),
+  ];
+  const oldCluePlan = planWindowTrim(oldClueProjection as any, 1);
+  const oldClueReplacement = new Map(oldCluePlan.edits.map((e) => [e.targetId, e.replacement])).get("oca") as any;
+  const oldClueText = oldClueReplacement.content[0].text;
+  assert(oldClueText.includes("codemode read window.ts") && !oldClueText.includes("code const"), "old boilerplate clue not regenerated");
+  const applyProjectionPlan = (input: any[], trimPlan: any) => {
+    const byTarget = new Map(trimPlan.edits.map((edit: any) => [edit.targetId, edit.replacement]));
+    return input.map((item) => {
+      if (!byTarget.has(item.sourceEntry.id)) return item;
+      const replacement = byTarget.get(item.sourceEntry.id);
+      if (replacement === null) return { ...item, messages: [] };
+      const visible = item.messages[0];
+      return { ...item, messages: [{ ...visible, content: (replacement as any).content }] };
+    });
+  };
+  const reapplied = planWindowTrim(applyProjectionPlan(projection, plan) as any, 1);
+  assert(reapplied.edits.length === 0, "window trim is not idempotent on replay");
+  const repairedReplay = planWindowTrim(applyProjectionPlan(oldClueProjection, oldCluePlan) as any, 1);
+  assert(repairedReplay.edits.length === 0, "boilerplate clue repair is not idempotent on replay");
+  const longProjection = [
+    entry("lu2", { role: "user", content: "task" }),
+    entry("la", {
+      role: "assistant",
+      content: [{
+        type: "toolCall",
+        id: "l1",
+        name: "bash",
+        arguments: { command: `${"a".repeat(30)} ${"b".repeat(30)} ${"c".repeat(30)}` },
+      }],
+    }),
+    entry("lrecent2", { role: "assistant", content: [{ type: "text", text: "recent" }] }),
+  ];
+  const longPlan = planWindowTrim(longProjection as any, 1);
+  const longContent = (new Map(longPlan.edits.map((e) => [e.targetId, e.replacement])).get("la") as any).content;
+  const longClue = longContent.find((b: any) => b.type === "text");
+  assert(longClue && longClue.text.length <= 100 && longClue.text.endsWith("]") && longClue.text.includes("..."), "clue truncation wrong");
+  return "text/clues preserved; thinking/toolCalls/toolResults trimmed; recent untouched; clue bounded and deterministic";
 });
 
 await check("high-water auto trim fires once and rearms below threshold", async () => {
@@ -1357,7 +1596,7 @@ await check("high-water auto trim fires once and rearms below threshold", async 
   writeFileSync(configPath, JSON.stringify({ keepRecentTurns: 1, offloadThresholdChars: 4000, autoTrimRatio: 0.6 }));
   process.env.PI_RECALL_CONFIG = configPath;
   process.env.PI_RECALL_DIR = join(root, "window-auto-recall");
-  const { handlers } = createHarness();
+  const { handlers, sent } = createHarness();
   const entry = (id: string, message: any) => ({
     sourceEntry: { type: "message", id, parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message },
     messages: [message],
@@ -1398,13 +1637,26 @@ await check("high-water auto trim fires once and rearms below threshold", async 
   for (const handler of handlers.get("turn_end") ?? []) await handler({}, ctx);
   assert((edits as any[]).length === 2, `expected 2 auto trim edits, got ${(edits as any[]).length}`);
   expectIncludes(notifications.at(-1) ?? "", "trimmed 1 old turn", "high-water notification");
+  assert(sent.length === 1, "first high-water trim should emit one notice");
+  expectIncludes(sent[0].message.content, "(1 turn(s), 1 tool result(s))", "first notice counts");
+  ctxEntries.push({
+    id: "n-auto",
+    type: "custom_message",
+    customType: "pi-recall-window-trim",
+    content: sent[0].message.content,
+    display: false,
+    details: sent[0].message.details,
+  } as any);
   for (const handler of handlers.get("turn_end") ?? []) await handler({}, ctx);
   assert((edits as any[]).length === 2, "auto trim fired again without rearming");
   usage = { tokens: 10, contextWindow: 100 };
   for (const handler of handlers.get("turn_end") ?? []) await handler({}, ctx);
   usage = { tokens: 90, contextWindow: 100 };
   for (const handler of handlers.get("turn_end") ?? []) await handler({}, ctx);
-  assert((edits as any[]).length === 4, "auto trim did not rearm after dropping below high-water");
+  assert((edits as any[]).length === 5, "auto trim did not rearm or update notice in place");
+  assert((sent as any[]).length === 1, "auto trim should reuse the single notice");
+  const noticeEdit = (edits as any[]).filter((edit) => edit.targetId === "n-auto").at(-1);
+  expectIncludes(noticeEdit?.replacement?.content ?? "", "(2 turn(s), 2 tool result(s))", "merged auto trim counts");
   for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
   process.env.PI_RECALL_CONFIG = previousConfig ?? "";
   if (!previousConfig) delete process.env.PI_RECALL_CONFIG;

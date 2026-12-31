@@ -237,24 +237,20 @@ function newlineCountBefore(text: string, index: number): number {
 }
 
 export function encodeCursor(cursor: RecallCursor): string {
-  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+  return `${cursor.r}:${cursor.c}:${cursor.o}`;
 }
 
 export function decodeCursor(value: string): RecallCursor {
-  try {
-    const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as RecallCursor;
-    if (
-      parsed &&
-      typeof parsed.r === "string" &&
-      Number.isInteger(parsed.c) &&
-      parsed.c >= 0 &&
-      Number.isInteger(parsed.o) &&
-      parsed.o >= 0
-    ) {
-      return parsed;
+  const parts = value.split(":");
+  if (parts.length === 3) {
+    const [r, c, o] = parts;
+    if (r && /^\d+$/.test(c) && /^\d+$/.test(o)) {
+      const chunk = Number(c);
+      const offset = Number(o);
+      if (Number.isSafeInteger(chunk) && Number.isSafeInteger(offset)) {
+        return { r, c: chunk, o: offset };
+      }
     }
-  } catch {
-    // fall through
   }
   throw new Error("Invalid recall cursor");
 }
